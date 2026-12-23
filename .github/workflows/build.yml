@@ -1,0 +1,78 @@
+name: Build
+
+# Push a tag named like NAME in config.sh to get a draft pre-release.
+# Test the archive on a real GPU before publishing it: GitHub's machines have none.
+# Run it by hand to only get the archive, without a release.
+on:
+  push:
+    tags: ["TD-Proton*"]
+  workflow_dispatch:
+
+concurrency: build
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Not newer: ubuntu-26.04 breaks 32-bit programs in Valve's SDK container (see GE-Proton)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      WORK: /var/tmp/touchdesigner-proton
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the config
+        run: |
+          . ./config.sh
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$NAME" ]; then
+              echo "The tag is $GITHUB_REF_NAME but config.sh says $NAME" >&2
+              exit 1
+          fi
+
+      - name: Free some disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+              /opt/hostedtoolcache /usr/share/swift /usr/share/miniconda
+          df -h /
+
+      - name: Install the tools
+        run: sudo apt-get update && sudo apt-get install -y podman autoconf
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.WORK }}/ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      - run: ./prepare.sh
+
+      - run: ./build.sh
+
+      - name: Show GE's patch log
+        if: failure()
+        run: tail -50 "$WORK/ge-patches.log" || true
+
+      - name: Save the compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.WORK }}/ccache
+          key: ccache-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.WORK }}/out/*
+          compression-level: 0
+
+      - name: Create the draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$NAME" "$WORK"/out/* --draft --prerelease --title "$NAME" \
+              --notes "Not tested yet."
