@@ -15,6 +15,7 @@ Applied on top of GE-Proton 11-19, in this order. Each file starts with a short 
 | 07 D3D12 fence from another process | Engine COMP crash on NVIDIA | new, 11-19 only |
 | 08 mixed semaphores | Engine COMP crash on AMD | new, 11-19 only |
 | 09 glyph bounds | Cut letters (p, g, j, y) in TouchDesigner's interface | new |
+| 10 geometry outline | Text SOP is empty with extrusion or closed polygons | new |
 
 07 and 08 fix the D3D12 fence code that was added in GE-Proton 11-19. Older versions don't need them.
 

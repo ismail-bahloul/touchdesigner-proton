@@ -1,0 +1,300 @@
+Subject: [PATCH] d2d1: Implement Outline() for geometries
+
+It was a stub. TouchDesigner calls it for each letter of a Text SOP with extrusion
+or closed polygons, and the SOP came out empty with no error.
+
+The triangulation already resolves overlaps and applies the fill mode, so the outline
+is the triangle edges that no other triangle shares, joined into figures.
+
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -3915,6 +3915,205 @@
+     return hr;
+ }
+ 
++struct d2d_outline_edge
++{
++    unsigned int origin, destination;
++    bool boundary;
++};
++
++static int __cdecl d2d_outline_edge_compare(const void *a, const void *b)
++{
++    const struct d2d_outline_edge *e0 = a, *e1 = b;
++
++    if (e0->origin != e1->origin)
++        return e0->origin < e1->origin ? -1 : 1;
++    if (e0->destination != e1->destination)
++        return e0->destination < e1->destination ? -1 : 1;
++    return 0;
++}
++
++/* Angle between two directions, as a value between 0 and 4 that grows with
++ * the angle. */
++static float d2d_pseudo_angle(const D2D1_POINT_2F *from, const D2D1_POINT_2F *to)
++{
++    float x = from->x * to->x + from->y * to->y, y = from->x * to->y - from->y * to->x, l;
++
++    if ((l = fabsf(x) + fabsf(y)) == 0.0f)
++        return 0.0f;
++    if (y >= 0.0f)
++        return 1.0f - x / l;
++    return 3.0f + x / l;
++}
++
++static void d2d_outline_emit_figure(D2D1_POINT_2F *p, size_t count, ID2D1SimplifiedGeometrySink *sink)
++{
++    size_t i, j, start;
++
++    /* Drop the vertices in the middle of a straight line, they come from
++     * intersections that are no longer part of the outline. */
++    do
++    {
++        start = count;
++        for (i = 0, j = 0; i < count && count >= 3; ++i)
++        {
++            const D2D1_POINT_2F *prev = j ? &p[j - 1] : &p[count - 1];
++            const D2D1_POINT_2F *next = i + 1 < count ? &p[i + 1] : &p[0];
++
++            if (d2d_point_ccw(prev, &p[i], next) != 0.0f)
++                p[j++] = p[i];
++        }
++        count = j;
++    }
++    while (count >= 3 && count != start);
++
++    if (count < 3)
++        return;
++
++    ID2D1SimplifiedGeometrySink_BeginFigure(sink, p[0], D2D1_FIGURE_BEGIN_FILLED);
++    ID2D1SimplifiedGeometrySink_AddLines(sink, &p[1], count - 1);
++    ID2D1SimplifiedGeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
++}
++
++/* The triangulation already resolves intersections and applies the fill mode.
++ * The outline is made of the triangle edges that no other triangle shares.
++ * Outer figures are counter-clockwise on screen, holes are clockwise. */
++static HRESULT d2d_geometry_outline(ID2D1Geometry *geometry, const D2D1_MATRIX_3X2_F *transform,
++        float tolerance, ID2D1SimplifiedGeometrySink *sink)
++{
++    struct d2d_outline_edge *edges = NULL, *edge, key;
++    size_t edge_count = 0, point_count, i, j, k, best;
++    size_t *position = NULL, *indices = NULL;
++    ID2D1PathGeometry *path_geometry;
++    const struct d2d_geometry *path;
++    D2D1_POINT_2F *points = NULL;
++    const D2D1_POINT_2F *v;
++    HRESULT hr;
++
++    if (FAILED(hr = d2d_geometry_get_simplified(geometry, transform, tolerance, &path_geometry)))
++        return hr;
++
++    path = unsafe_impl_from_ID2D1Geometry((ID2D1Geometry *)path_geometry);
++    v = path->fill.vertices;
++
++    ID2D1SimplifiedGeometrySink_SetFillMode(sink, D2D1_FILL_MODE_ALTERNATE);
++
++    if (!path->fill.face_count)
++        goto done;
++
++    if (!(edges = calloc(path->fill.face_count * 3, sizeof(*edges)))
++            || !(points = calloc(path->fill.face_count * 3, sizeof(*points)))
++            || !(indices = calloc(path->fill.face_count * 3, sizeof(*indices)))
++            || !(position = calloc(path->fill.vertex_count, sizeof(*position))))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++
++    for (i = 0; i < path->fill.face_count; ++i)
++    {
++        const struct d2d_face *face = &path->fill.faces[i];
++
++        for (j = 0; j < 3; ++j)
++        {
++            edges[edge_count].origin = face->v[(j + 1) % 3];
++            edges[edge_count].destination = face->v[j];
++            ++edge_count;
++        }
++    }
++    qsort(edges, edge_count, sizeof(*edges), d2d_outline_edge_compare);
++
++    for (i = 0; i < edge_count; ++i)
++    {
++        key.origin = edges[i].destination;
++        key.destination = edges[i].origin;
++        edges[i].boundary = !bsearch(&key, edges, edge_count, sizeof(*edges), d2d_outline_edge_compare);
++    }
++
++    /* Keep only the boundary, the array stays sorted. */
++    for (i = 0, j = 0; i < edge_count; ++i)
++    {
++        if (edges[i].boundary)
++            edges[j++] = edges[i];
++    }
++    edge_count = j;
++
++    for (i = 0; i < edge_count; ++i)
++    {
++        if (!edges[i].boundary)
++            continue;
++
++        point_count = 0;
++        edge = &edges[i];
++        for (;;)
++        {
++            D2D1_POINT_2F back, dir;
++            float angle, best_angle;
++            size_t lo, hi;
++
++            edge->boundary = false;
++            indices[point_count] = edge->origin;
++            points[point_count++] = v[edge->origin];
++            position[edge->origin] = point_count;
++
++            /* Back on a vertex of the current figure: that part is complete. */
++            if ((j = position[edge->destination]))
++            {
++                --j;
++                for (k = j; k < point_count; ++k)
++                    position[indices[k]] = 0;
++                d2d_outline_emit_figure(&points[j], point_count - j, sink);
++                if (!(point_count = j))
++                    break;
++            }
++
++            for (lo = 0, hi = edge_count; lo < hi;)
++            {
++                k = lo + (hi - lo) / 2;
++                if (edges[k].origin < edge->destination)
++                    lo = k + 1;
++                else
++                    hi = k;
++            }
++
++            /* Figures can touch at a vertex. Take the edge that borders the
++             * same part of the interior, so that they stay separate. */
++            d2d_point_subtract(&back, &v[edge->origin], &v[edge->destination]);
++            best = edge_count;
++            best_angle = 0.0f;
++            for (k = lo; k < edge_count && edges[k].origin == edge->destination; ++k)
++            {
++                if (!edges[k].boundary)
++                    continue;
++                d2d_point_subtract(&dir, &v[edges[k].destination], &v[edges[k].origin]);
++                angle = d2d_pseudo_angle(&back, &dir);
++                if (best == edge_count || angle < best_angle)
++                {
++                    best = k;
++                    best_angle = angle;
++                }
++            }
++
++            if (best == edge_count)
++            {
++                WARN("Outline figure is not closed.\n");
++                for (k = 0; k < point_count; ++k)
++                    position[indices[k]] = 0;
++                break;
++            }
++            edge = &edges[best];
++        }
++    }
++
++done:
++    free(position);
++    free(indices);
++    free(points);
++    free(edges);
++    ID2D1PathGeometry_Release(path_geometry);
++
++    return hr;
++}
++
+ static float d2d_triangle_area(const D2D1_TRIANGLE *triangle)
+ {
+     D2D1_POINT_2F point2, point3;
+@@ -3981,9 +4180,11 @@
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    struct d2d_geometry *geometry = impl_from_ID2D1PathGeometry1(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
++
++    return d2d_geometry_outline(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_ComputeArea(ID2D1PathGeometry1 *iface,
+@@ -4325,9 +4526,11 @@
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_Outline(ID2D1EllipseGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    struct d2d_geometry *geometry = impl_from_ID2D1EllipseGeometry(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
++
++    return d2d_geometry_outline(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_ComputeArea(ID2D1EllipseGeometry *iface,
+@@ -4735,9 +4938,11 @@
+ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_Outline(ID2D1RectangleGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    struct d2d_geometry *geometry = impl_from_ID2D1RectangleGeometry(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
++
++    return d2d_geometry_outline(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_ComputeArea(ID2D1RectangleGeometry *iface,
+@@ -5101,9 +5306,11 @@
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_Outline(ID2D1RoundedRectangleGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    struct d2d_geometry *geometry = impl_from_ID2D1RoundedRectangleGeometry(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
++
++    return d2d_geometry_outline(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_ComputeArea(ID2D1RoundedRectangleGeometry *iface,
+@@ -5449,9 +5656,11 @@
+ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_Outline(ID2D1TransformedGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    struct d2d_geometry *geometry = impl_from_ID2D1TransformedGeometry(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
++
++    return d2d_geometry_outline(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_ComputeArea(ID2D1TransformedGeometry *iface,
+@@ -5715,9 +5924,11 @@
+ static HRESULT STDMETHODCALLTYPE d2d_geometry_group_Outline(ID2D1GeometryGroup *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    struct d2d_geometry *geometry = impl_from_ID2D1GeometryGroup(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
++
++    return d2d_geometry_outline(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_geometry_group_ComputeArea(ID2D1GeometryGroup *iface,
