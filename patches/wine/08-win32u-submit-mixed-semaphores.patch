@@ -1,0 +1,61 @@
+Subject: [PATCH] win32u: Fix submits that mix D3D12 fences and other semaphores
+
+The other semaphores were converted to host handles too early, then read again as
+client handles. TouchEngine crashed on AMD.
+
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -7588,7 +7588,12 @@
+             VkSemaphore *semaphores = (VkSemaphore *)submit->pWaitSemaphores; /* cast away const, it has been copied in the thunks */
+             struct semaphore *semaphore = semaphore_from_handle( semaphores[j] );
+             if (semaphore->info.type) convert_waits = TRUE;
+-            else                      semaphores[j] = semaphore->obj.host.semaphore;
++        }
++        /* with a mix of both kinds, the client handles are still needed below */
++        for (uint32_t j = 0; !convert_waits && j < submit->waitSemaphoreCount; j++)
++        {
++            VkSemaphore *semaphores = (VkSemaphore *)submit->pWaitSemaphores;
++            semaphores[j] = semaphore_from_handle( semaphores[j] )->obj.host.semaphore;
+         }
+ 
+         for (uint32_t j = 0; j < submit->signalSemaphoreCount; j++)
+@@ -7596,7 +7601,12 @@
+             VkSemaphore *semaphores = (VkSemaphore *)submit->pSignalSemaphores; /* cast away const, it has been copied in the thunks */
+             struct semaphore *semaphore = semaphore_from_handle( semaphores[j] );
+             if (semaphore->info.type) convert_signals = TRUE;
+-            else                      semaphores[j] = semaphore->obj.host.semaphore;
++        }
++        /* with a mix of both kinds, the client handles are still needed below */
++        for (uint32_t j = 0; !convert_signals && j < submit->signalSemaphoreCount; j++)
++        {
++            VkSemaphore *semaphores = (VkSemaphore *)submit->pSignalSemaphores;
++            semaphores[j] = semaphore_from_handle( semaphores[j] )->obj.host.semaphore;
+         }
+ 
+         for (next = &prev->pNext; *next; prev = *next, next = &(*next)->pNext)
+@@ -7662,7 +7672,11 @@
+                 {
+                     struct semaphore *semaphore = semaphore_from_handle( submit->pWaitSemaphores[j] );
+ 
+-                    if (!semaphore->info.type) continue;
++                    if (!semaphore->info.type)
++                    {
++                        wait_semaphores[j] = semaphore->obj.host.semaphore;
++                        continue;
++                    }
+                     add_sem_wait_op( device, semaphore, values[j], &wait_semaphores[j], &values[j] );
+                 }
+             }
+@@ -7705,7 +7719,11 @@
+                 {
+                     struct semaphore *semaphore = semaphore_from_handle( submit->pSignalSemaphores[j] );
+ 
+-                    if (!semaphore->info.type) continue;
++                    if (!semaphore->info.type)
++                    {
++                        signal_semaphores[j] = semaphore->obj.host.semaphore;
++                        continue;
++                    }
+                     add_sem_signal_op( device, semaphore, values[j], &signal_semaphores[j], &values[j], FALSE );
+                 }
+             }

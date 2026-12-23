@@ -1,0 +1,38 @@
+Subject: [PATCH] win32u: Fix D3D12 fences imported from another process
+
+A fence from another process kept a timeline pointer that is only valid in the
+process that created it, and TouchDesigner crashed when loading an Engine COMP.
+Also turn the timeline value translation off by default, since it only works
+inside one process. WINE_D3D12_FENCE_TIMELINE=1 turns it back on.
+
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -743,13 +743,12 @@
+ 
+     if (cached == -1)
+     {
+-        const char *sgi = getenv( "SteamGameId" );
++        /* The value translation only works inside one process. TouchDesigner shares fences with
++         * TouchEngine.exe, which would then see different values, so it is opt-in here. */
++        const char *e = getenv( "WINE_D3D12_FENCE_TIMELINE" );
+ 
+-        cached  = sgi && (
+-                !strcmp( sgi, "286690" )
+-                || !strcmp( sgi, "287390" )
+-            );
+-        if (cached) FIXME( "Disabled d3d12 timeline support.\n" );
++        cached = !e || strcmp( e, "1" );
++        if (cached) TRACE( "Disabled d3d12 timeline support.\n" );
+     }
+     return cached;
+ }
+@@ -8195,7 +8194,8 @@
+     if (fence_info.type && fence_info.pid != GetCurrentProcessId())
+     {
+         FIXME( "d3d12 fence from other process.\n" );
+-        memset( &semaphore->info, 0, sizeof(semaphore->info) );
++        /* the timeline pointer is only valid in the process that created the fence */
++        memset( &fence_info, 0, sizeof(fence_info) );
+     }
+ 
+     if ((fd_info.fd = d3dkmt_object_get_fd( local )) < 0) res = VK_ERROR_INVALID_EXTERNAL_HANDLE;

@@ -1,0 +1,31 @@
+# Patches
+
+Applied on top of GE-Proton 11-19, in this order. Each file starts with a short explanation.
+
+## Wine
+
+| Patch | Fixes | From |
+|---|---|---|
+| 01 dwrite glyph bitmap cache | Hangs on the splash screen and crashes when drawing text | KitsuneDev |
+| 02 dwrite fonts directory | Web Render crash when a font is missing from the registry | KitsuneDev |
+| 03 NVIDIA driver info | Hardware video decoding is turned off | KitsuneDev |
+| 04 qcap release on stop | The webcam stays busy after Video Device In is turned off | TouchDesigner-Linux |
+| 05 keyed mutex | Flex, Flow and Web Render shared textures | TouchDesigner-Linux |
+| 06 device memory requirements | Engine COMP crash on AMD | TouchDesigner-Linux |
+| 07 D3D12 fence from another process | Engine COMP crash on NVIDIA | new, 11-19 only |
+| 08 mixed semaphores | Engine COMP crash on AMD | new, 11-19 only |
+
+07 and 08 fix the D3D12 fence code that was added in GE-Proton 11-19. Older versions don't need them.
+
+## DXVK, NVAPI, CUDA and NVENC
+
+| Patch | Fixes | From |
+|---|---|---|
+| dxvk 01 keyed mutex flush | Shared textures with old content | KitsuneDev |
+| dxvk 02 shared buffers | NVIDIA Flex | TouchDesigner-Linux |
+| dxvk 03 NT handles | Web Render is black with Use Shared Texture | TouchDesigner-Linux |
+| dxvk-nvapi 01 Flex query | NVIDIA Flex crash | TouchDesigner-Linux |
+| nvcuda 01 D3DKMT | NVIDIA CUDA TOPs | TouchDesigner-Linux |
+| nvenc 01 input formats | Video Stream Out can't encode | TouchDesigner-Linux |
+
+The full story and measurements are in the [TouchDesigner-Linux patch notes](https://github.com/ismail-bahloul/TouchDesigner-Linux/blob/main/patches/README.md).
