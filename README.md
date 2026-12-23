@@ -2,7 +2,7 @@
 
 A Proton build to run [TouchDesigner](https://derivative.ca) on Linux.
 
-It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 14 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together.
+It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 15 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together.
 
 > **This is a beta.** It was only tested on one PC. If you just want to use TouchDesigner, start with [TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux).
 
@@ -28,13 +28,13 @@ You need [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) an
 Download the archive and its checksum from the [releases](https://github.com/ismail-bahloul/touchdesigner-proton/releases), then from that folder:
 
 ```bash
-sha256sum -c TD-Proton11-19-beta1.sha256
+sha256sum -c TD-Proton11-19-beta2.sha256
 
 BETA=~/.local/share/touchdesigner-beta
 cp -a --reflink=auto ~/.local/share/touchdesigner-linux "$BETA"
 mv "$BETA/runner" "$BETA/runner-old"
 mkdir "$BETA/runner"
-tar xzf TD-Proton11-19-beta1.tar.gz -C "$BETA/runner" --strip-components=1
+tar xzf TD-Proton11-19-beta2.tar.gz -C "$BETA/runner" --strip-components=1
 cp -a "$BETA/runner-old/bin" "$BETA/runner/"
 
 TD_BASE_DIR="$BETA" touchdesigner

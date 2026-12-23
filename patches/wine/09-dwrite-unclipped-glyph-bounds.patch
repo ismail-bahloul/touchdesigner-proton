@@ -1,0 +1,28 @@
+Subject: [PATCH] dwrite: Return the full glyph bounds from DrawGlyphRun
+
+TouchDesigner draws each glyph at (0, 0) to get its size, then draws it again at
+the right place. The bounds were clipped to the target, so letters going below the
+baseline (p, g, j, y) lost everything above it.
+
+--- a/dlls/dwrite/gdiinterop.c
++++ b/dlls/dwrite/gdiinterop.c
+@@ -474,16 +474,14 @@
+                 blit_8(&target->dib, bitmap, &target_rect, color);
+             else
+                 blit_subpixel_888(&target->dib, target->size.cx, bitmap, &target_rect, color);
+-
+-            if (bbox_ret) *bbox_ret = target_rect;
+         }
+ 
+         free(bitmap);
+     }
+-    else if (bbox_ret)
+-    {
++
++    /* Not clipped to the target: used to measure glyphs. */
++    if (bbox_ret)
+         *bbox_ret = bounds;
+-    }
+ 
+     IDWriteGlyphRunAnalysis_Release(analysis);
+ 
