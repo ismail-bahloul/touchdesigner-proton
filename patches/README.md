@@ -20,8 +20,15 @@ Applied on top of GE-Proton 11-19, in this order. Each file starts with a short 
 | 12 shared DLL sections | Web Render uses 2 GB per web page, about half with this | new |
 | 13 MIDI to software synths | MIDI Out sends nothing to synths like FluidSynth | new |
 | 14 Noto CJK | One to two minutes of black screen at the first start when Noto Sans CJK is installed | new |
+| 15 Wine Mono on demand | Wine downloads and installs Mono in every new prefix, now that it isn't in the build | new |
 
 07 and 08 fix the D3D12 fence code that was added in GE-Proton 11-19. Older versions don't need them.
+
+## Proton
+
+| Patch | Why | From |
+|---|---|---|
+| 01 no Mono, Gecko, Xalia | TouchDesigner doesn't use them: 500 MB less on disk. Wine offers to download Mono or Gecko if a program needs them | new |
 
 ## DXVK, NVAPI, CUDA and NVENC
 

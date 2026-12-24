@@ -41,7 +41,7 @@ fi
 patch -s -Np1 -i .github/patches/0001-build-strip-binaries-early.patch
 
 echo "Applying the TouchDesigner patches..."
-for entry in wine:wine dxvk:dxvk dxvk-nvapi:dxvk-nvapi nvcuda:nvidia-libs/nvcuda nvenc:nvidia-libs/nvenc; do
+for entry in proton:. wine:wine dxvk:dxvk dxvk-nvapi:dxvk-nvapi nvcuda:nvidia-libs/nvcuda nvenc:nvidia-libs/nvenc; do
     for p in "$HERE/patches/${entry%%:*}"/*.patch; do
         echo "  ${p#"$HERE/patches/"}"
         # no fuzz: a patch that has to guess needs a rebase

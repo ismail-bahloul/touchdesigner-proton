@@ -1,0 +1,56 @@
+Subject: [PATCH] mscoree: Only ask for Wine Mono when a .NET program needs it
+
+The runner comes without Wine Mono. Wine would then install it in every new
+prefix, with a dialog and a 80 MB download, for programs that never use it.
+Do the same as mshtml does for Gecko: ask when the first .NET program starts.
+
+--- a/dlls/mscoree/metahost.c
++++ b/dlls/mscoree/metahost.c
+@@ -420,8 +420,14 @@
+ 
+     if (!get_mono_path(mono_path, FALSE))
+     {
+-        ERR("Wine Mono is not installed\n");
+-        return CLR_E_SHIM_RUNTIME;
++        static LONG asked;
++
++        if (!InterlockedExchange(&asked, 1)) invoke_appwiz();
++        if (!get_mono_path(mono_path, FALSE))
++        {
++            ERR("Wine Mono is not installed\n");
++            return CLR_E_SHIM_RUNTIME;
++        }
+     }
+ 
+     EnterCriticalSection(&runtime_list_cs);
+--- a/dlls/mscoree/mscoree_main.c
++++ b/dlls/mscoree/mscoree_main.c
+@@ -758,7 +758,7 @@
+     return 0;
+ }
+ 
+-static BOOL invoke_appwiz(void)
++BOOL invoke_appwiz(void)
+ {
+     PROCESS_INFORMATION pi;
+     STARTUPINFOW si;
+@@ -874,7 +874,8 @@
+     if (!get_mono_path(mono_path, FALSE))
+     {
+         TRACE("mono runtime not found\n");
+-        return invoke_appwiz();
++        /* Not needed yet, CLRRuntimeInfo_GetRuntimeHost() asks for it. */
++        return TRUE;
+     }
+ 
+     TRACE("mono runtime is at %s\n", debugstr_w(mono_path));
+--- a/dlls/mscoree/mscoree_private.h
++++ b/dlls/mscoree/mscoree_private.h
+@@ -107,6 +107,7 @@
+     ICLRRuntimeInfo **result);
+ 
+ extern BOOL get_mono_path(LPWSTR path, BOOL skip_local);
++extern BOOL invoke_appwiz(void);
+ 
+ extern MonoDomain* get_root_domain(void);
+ 

@@ -24,10 +24,6 @@ while read -r url; do
     curl -fL --retry 5 --retry-all-errors -o "$f.tmp" "$url"
     mv "$f.tmp" "$f"
 done <<EOF
-https://dl.winehq.org/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86.tar.xz
-https://dl.winehq.org/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz
-https://github.com/madewokherd/wine-mono/releases/download/wine-mono-11.3.0/wine-mono-11.3.0-x86.tar.xz
-https://github.com/madewokherd/xalia/releases/download/xalia-0.5.1/xalia-0.5.1-net48-mono.zip
 https://www.x.org/releases/individual/app/xrandr-1.5.4.tar.xz
 EOF
 

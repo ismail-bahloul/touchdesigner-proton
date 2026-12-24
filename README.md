@@ -2,7 +2,7 @@
 
 A Proton build to run [TouchDesigner](https://derivative.ca) on Linux.
 
-It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 20 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together.
+It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 22 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together. Wine Mono and Gecko are left out, Wine offers to download them if a plugin needs .NET or HTML.
 
 > It was only tested on one PC so far. If you just want to use TouchDesigner, start with [TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux).
 

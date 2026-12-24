@@ -1,0 +1,50 @@
+Subject: [PATCH] Leave Wine Mono, Gecko and Xalia out
+
+TouchDesigner uses none of them, and they are a third of the size of the build.
+Wine downloads Mono and Gecko when a program needs them (see patch 15 of Wine).
+Xalia is a gamepad helper for game launchers, and it needs Mono.
+
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -1476,8 +1476,6 @@
+ $(OBJ)/.gecko-x86_64-dist: $(GECKO_x86_64_DST)
+ 	touch $@
+ 
+-all-dist: $(OBJ)/.gecko-i386-dist $(OBJ)/.gecko-x86_64-dist
+-
+ gecko-distclean::
+ 	rm -rf $(OBJ)/.gecko-{i386,x86_64}-dist
+ 
+@@ -1572,12 +1570,6 @@
+ 	rm -f $(DIST_WINEMONO_DIR)/wine-mono; ln -s wine-mono-$(WINEMONO_VER) $(DIST_WINEMONO_DIR)/wine-mono
+ 	touch $@
+ 
+-all-dist: $(DIST_WINEMONO)
+-
+-# wineboot only installs the Wine Mono support package when it can find the
+-# runtime, through the wine-mono symlink made above.
+-default_pfx: $(DIST_WINEMONO)
+-
+ mono-distclean::
+ 	rm -rf $(OBJ)/.wine-mono-dist
+ 
+@@ -1614,8 +1606,6 @@
+ $(DIST_XALIA): $(DIST_XALIA_MAIN)
+ 	touch $@
+ 
+-all-dist: $(DIST_XALIA)
+-
+ xalia-distclean::
+ 	rm -rf $(OBJ)/.xalia-dist
+ 
+--- a/proton
++++ b/proton
+@@ -2753,7 +2753,7 @@
+             if "noxalia" in self.compat_config:
+                 self.env["PROTON_USE_XALIA"] = "0"
+             else:
+-                self.env["PROTON_USE_XALIA"] = "1"
++                self.env["PROTON_USE_XALIA"] = "0"
+                 if "xalia" not in self.compat_config:
+                     self.env["XALIA_SUPPORTED_ONLY"] = "1"
+ 
