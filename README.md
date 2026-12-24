@@ -23,7 +23,9 @@ Not tested: Intel GPUs, desktop AMD cards, other distros, other TouchDesigner ve
 
 ## Try it
 
-You need [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and TouchDesigner-Linux 1.11 or newer, installed with `td-install --runner proton11`. These steps work on a copy, your current install is not touched.
+The easy way is the [v2.0 beta of TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux/issues/59), it installs this build for you.
+
+If you already have an install made with `--runner proton11` (TouchDesigner-Linux 1.11 or newer), you can also try the archive by hand. These steps work on a copy, your current install is not touched.
 
 Download the archive and its checksum from the [releases](https://github.com/ismail-bahloul/touchdesigner-proton/releases), then from that folder:
 
@@ -66,7 +68,7 @@ The result is in `/var/tmp/touchdesigner-proton/out`. Set `WORK` to use another 
 ## Credits
 
 - [GloriousEggroll](https://github.com/GloriousEggroll/proton-ge-custom) for GE-Proton, and Valve, Wine, DXVK and everyone behind Proton.
-- [KitsuneDev](https://github.com/KitsuneDev/daw-proton-ge) for DAW-GE-Proton, the Proton that TouchDesigner-Linux uses today. Four of the patches come from there.
+- [KitsuneDev](https://github.com/KitsuneDev/daw-proton-ge) for DAW-GE-Proton, the Proton that TouchDesigner-Linux 1.x uses with `--runner proton11`. Four of the patches come from there.
 - [SveSop](https://github.com/SveSop) for nvcuda and nvenc.
 
 Not affiliated with Derivative, Valve or GE-Proton.
