@@ -4,11 +4,11 @@ A Proton build to run [TouchDesigner](https://derivative.ca) on Linux.
 
 It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 19 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together.
 
-> **This is a beta.** It was only tested on one PC. If you just want to use TouchDesigner, start with [TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux).
+> It was only tested on one PC so far. If you just want to use TouchDesigner, start with [TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux).
 
 ## What was tested
 
-TouchDesigner 2025.33500 on CachyOS, on a hybrid laptop.
+TouchDesigner 2025.33230 and 2025.33500 on CachyOS, on a hybrid laptop.
 
 | | NVIDIA RTX 3070 Laptop | AMD iGPU (RADV) |
 |---|---|---|
@@ -19,36 +19,13 @@ TouchDesigner 2025.33500 on CachyOS, on a hybrid laptop.
 | Video Stream Out and In (NVENC, NVDEC) | OK | needs NVIDIA |
 | Webcam | OK | not tested |
 
-Not tested: Intel GPUs, desktop AMD cards, other distros, other TouchDesigner versions, long sessions.
+Also tested, 3 hours of a busy project on each GPU, and on NVIDIA only: audio, MIDI, VST3, Touch In and Out, a second screen.
 
-## Try it
+Not tested: Intel GPUs, desktop AMD cards, other distros.
 
-The easy way is the [v2.0 beta of TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux/issues/59), it installs this build for you.
+## Use it
 
-If you already have an install made with `--runner proton11` (TouchDesigner-Linux 1.11 or newer), you can also try the archive by hand. These steps work on a copy, your current install is not touched.
-
-Download the archive and its checksum from the [releases](https://github.com/ismail-bahloul/touchdesigner-proton/releases), then from that folder:
-
-```bash
-sha256sum -c TD-Proton11-19-beta3.sha256
-
-BETA=~/.local/share/touchdesigner-beta
-cp -a --reflink=auto ~/.local/share/touchdesigner-linux "$BETA"
-mv "$BETA/runner" "$BETA/runner-old"
-mkdir "$BETA/runner"
-tar xzf TD-Proton11-19-beta3.tar.gz -C "$BETA/runner" --strip-components=1
-cp -a "$BETA/runner-old/bin" "$BETA/runner/"
-
-TD_BASE_DIR="$BETA" touchdesigner
-```
-
-Check that it renders:
-
-```bash
-TD_BASE_DIR="$BETA" touchdesigner selftest --full
-```
-
-Don't run `touchdesigner update` on the copy, it would install files made for another Proton. To go back, delete `~/.local/share/touchdesigner-beta`.
+[TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux) 2.0 installs this build for you. There is nothing to set up by hand.
 
 ## Report a problem
 
