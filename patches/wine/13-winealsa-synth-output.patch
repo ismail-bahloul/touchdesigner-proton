@@ -1,0 +1,16 @@
+Subject: [PATCH] winealsa: Send MIDI to software synths
+
+ALSA ports with the synth type (FluidSynth for example) are seen as FM synths.
+They could be opened, but every note and controller was refused. SysEx is still
+ignored for them.
+
+--- a/dlls/winealsa.drv/alsamidi.c
++++ b/dlls/winealsa.drv/alsamidi.c
+@@ -676,6 +676,7 @@
+ 
+     switch (dest->caps.wTechnology)
+     {
++    case MOD_FMSYNTH:
+     case MOD_SYNTH:
+     case MOD_MIDIPORT:
+     {
