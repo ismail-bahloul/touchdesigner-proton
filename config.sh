@@ -1,5 +1,5 @@
 # What gets built. Sourced by prepare.sh and build.sh.
-NAME=TD-Proton11-19-beta2
+NAME=TD-Proton11-19-beta3
 GE_REPO=https://github.com/GloriousEggroll/proton-ge-custom
 GE_TAG=GE-Proton11-19
 # Newer than the one GE ships: updated for Wine 11

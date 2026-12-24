@@ -28,13 +28,13 @@ You need [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) an
 Download the archive and its checksum from the [releases](https://github.com/ismail-bahloul/touchdesigner-proton/releases), then from that folder:
 
 ```bash
-sha256sum -c TD-Proton11-19-beta2.sha256
+sha256sum -c TD-Proton11-19-beta3.sha256
 
 BETA=~/.local/share/touchdesigner-beta
 cp -a --reflink=auto ~/.local/share/touchdesigner-linux "$BETA"
 mv "$BETA/runner" "$BETA/runner-old"
 mkdir "$BETA/runner"
-tar xzf TD-Proton11-19-beta2.tar.gz -C "$BETA/runner" --strip-components=1
+tar xzf TD-Proton11-19-beta3.tar.gz -C "$BETA/runner" --strip-components=1
 cp -a "$BETA/runner-old/bin" "$BETA/runner/"
 
 TD_BASE_DIR="$BETA" touchdesigner
