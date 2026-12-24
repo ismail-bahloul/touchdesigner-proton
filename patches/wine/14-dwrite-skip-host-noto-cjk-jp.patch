@@ -1,0 +1,45 @@
+Subject: [PATCH] dwrite: Leave Noto Sans CJK JP to TouchDesigner
+
+TouchDesigner has its own copy of this font, with a cache that is already built,
+and uses it when a text has characters its font doesn't have. When the system has
+the same font, TouchDesigner picks that one and builds the cache again before its
+first window opens: one or two minutes with a black screen.
+
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -8029,6 +8029,22 @@
+     return refcount;
+ }
+ 
++static BOOL is_touchdesigner_fallback_font(struct dwrite_fontset_entry *entry)
++{
++    static const WCHAR family[] = L"Noto Sans CJK JP";
++    IDWriteLocalizedStrings *names;
++    WCHAR name[64];
++    BOOL ret;
++
++    if (!(names = fontset_entry_get_property(entry, DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME)))
++        return FALSE;
++    /* Other weights have their own names: "Noto Sans CJK JP Medium" */
++    ret = SUCCEEDED(IDWriteLocalizedStrings_GetString(names, 0, name, ARRAY_SIZE(name))) &&
++            !wcsncmp(name, family, ARRAY_SIZE(family) - 1);
++    IDWriteLocalizedStrings_Release(names);
++    return ret;
++}
++
+ static HRESULT fontset_builder_add_entry(struct dwrite_fontset_builder *builder, const struct dwrite_fontset_entry_desc *desc)
+ {
+     struct dwrite_fontset_entry *entry;
+@@ -8043,6 +8059,12 @@
+     if (FAILED(hr = fontset_create_entry(desc->file, desc->face_type, desc->face_index, desc->simulations, &entry)))
+         return hr;
+ 
++    if (builder->is_system && is_touchdesigner_fallback_font(entry))
++    {
++        release_fontset_entry(entry);
++        return S_OK;
++    }
++
+     builder->entries[builder->count++] = entry;
+ 
+     return S_OK;
