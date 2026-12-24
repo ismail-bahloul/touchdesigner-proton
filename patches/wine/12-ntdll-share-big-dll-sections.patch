@@ -1,0 +1,121 @@
+Subject: [PATCH] ntdll: Share big DLL sections that are not page-aligned
+
+Wine can't map these sections from the file, so it copied them in every process.
+Web Render uses Chromium: libcef.dll is 200 MB, for about 6 processes per web page.
+Sections over 16 MB now go through a page-aligned copy in the prefix
+(.section-cache), that all the processes map.
+
+An example with 3 web pages goes from 9.4 GB to 5.2 GB.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -25,8 +25,10 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -2585,6 +2587,88 @@
+ }
+ 
+ 
++/* Sections that are not page-aligned in the file can't be mapped, so every process gets its
++ * own copy in memory. That is a lot with Chromium (libcef.dll is 200 MB, for each process of
++ * each web page). Big sections go through a page-aligned copy in the prefix, that all the
++ * processes map. */
++static const size_t section_cache_min_size = 16 * 1024 * 1024;
++static const time_t section_cache_max_age = 30 * 24 * 3600;
++
++static void clean_section_cache( const char *dir )
++{
++    char path[PATH_MAX];
++    struct dirent *de;
++    struct stat st;
++    DIR *d;
++
++    if (!(d = opendir( dir ))) return;
++    while ((de = readdir( d )))
++    {
++        if (de->d_name[0] == '.') continue;
++        if (snprintf( path, sizeof(path), "%s/%s", dir, de->d_name ) >= sizeof(path)) continue;
++        if (!stat( path, &st ) && S_ISREG( st.st_mode ) && time( NULL ) - st.st_mtime > section_cache_max_age)
++            unlink( path );
++    }
++    closedir( d );
++}
++
++static int create_cached_section( const char *dir, const char *path, int fd, off_t offset, size_t size )
++{
++    char tmp[PATH_MAX];
++    size_t pos = 0;
++    ssize_t len;
++    char *buffer;
++    int ret;
++
++    mkdir( dir, 0700 );
++    clean_section_cache( dir );
++    if (snprintf( tmp, sizeof(tmp), "%s/tmp-XXXXXX", dir ) >= sizeof(tmp)) return -1;
++    if ((ret = mkostemp( tmp, O_CLOEXEC )) == -1) return -1;
++    if ((buffer = malloc( 1024 * 1024 )))
++    {
++        while (pos < size)
++        {
++            len = pread( fd, buffer, min( size - pos, 1024 * 1024 ), offset + pos );
++            if (len <= 0 || write( ret, buffer, len ) != len) break;
++            pos += len;
++        }
++        free( buffer );
++    }
++    /* renamed once complete, so that other processes never see a partial copy */
++    if (pos == size && !rename( tmp, path )) return ret;
++    unlink( tmp );
++    close( ret );
++    return -1;
++}
++
++static BOOL map_cached_section( void *addr, size_t map_size, int prot, int fd, off_t offset, size_t size )
++{
++    char dir[PATH_MAX], path[PATH_MAX];
++    struct stat st, cached;
++    void *ret;
++    int cache_fd;
++
++    if (!config_dir || fstat( fd, &st ) || offset + (off_t)size > st.st_size) return FALSE;
++    if (snprintf( dir, sizeof(dir), "%s/.section-cache", config_dir ) >= sizeof(dir)) return FALSE;
++    if (snprintf( path, sizeof(path), "%s/%llx-%llx-%llx.%lx-%llx-%llx", dir, (long long)st.st_ino,
++                  (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec,
++                  (long long)offset, (long long)size ) >= sizeof(path)) return FALSE;
++
++    cache_fd = open( path, O_RDONLY | O_CLOEXEC );
++    if (cache_fd != -1 && (fstat( cache_fd, &cached ) || cached.st_size != size))
++    {
++        close( cache_fd );
++        cache_fd = -1;
++    }
++    if (cache_fd == -1 && (cache_fd = create_cached_section( dir, path, fd, offset, size )) == -1) return FALSE;
++
++    ret = mmap( addr, map_size, prot, MAP_FIXED | MAP_PRIVATE, cache_fd, 0 );
++    futimens( cache_fd, NULL );  /* still in use, see clean_section_cache() */
++    close( cache_fd );
++    return ret != MAP_FAILED;
++}
++
++
+ /***********************************************************************
+  *           map_file_into_view
+  *
+@@ -2659,6 +2743,9 @@
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
++    if (size >= section_cache_min_size && host_addr == map_addr && host_size == map_size &&
++        map_cached_section( host_addr, host_size, prot, fd, offset, size )) return STATUS_SUCCESS;
++
+     mprotect( map_addr, map_size, PROT_READ | PROT_WRITE );
+     pread( fd, map_addr, size, offset );
+     return STATUS_SUCCESS;

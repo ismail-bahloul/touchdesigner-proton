@@ -17,6 +17,7 @@ Applied on top of GE-Proton 11-19, in this order. Each file starts with a short 
 | 09 glyph bounds | Cut letters (p, g, j, y) in TouchDesigner's interface | new |
 | 10 geometry outline | Text SOP is empty with extrusion or closed polygons | new |
 | 11 desktop deadlock | Installer or TouchDesigner never starts, stuck before the first window | new |
+| 12 shared DLL sections | Web Render uses 2 GB per web page, about half with this | new |
 
 07 and 08 fix the D3D12 fence code that was added in GE-Proton 11-19. Older versions don't need them.
 
