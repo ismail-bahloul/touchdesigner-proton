@@ -1,0 +1,29 @@
+Subject: [PATCH] win32u: Don't ask for the desktop window while creating it
+
+The window style workarounds skip the desktop window, but they compared the class name
+to an atom. Class names are always strings now ("#32769"), so the check never matched.
+explorer.exe then asked for the desktop it was creating and started a second explorer.
+Both waited for each other, and every program after them. Seen when TouchDesigner's
+installer runs in a container.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -6314,7 +6314,7 @@
+     return cached;
+ }
+ 
+-static void style_fixup_workarounds( CREATESTRUCTW *cs, const UNICODE_STRING *class_name )
++static void style_fixup_workarounds( CREATESTRUCTW *cs, UNICODE_STRING *class_name )
+ {
+     static const WCHAR BlockClickMASKWndW[] = {'B','l','o','c','k','C','l','i','c','k','M','A','S','K','W','n','d'};
+     static const WCHAR EASteamLauncherSplash[] = {'E','A','S','t','e','a','m','L','a','u','n','c','h','e','r','S','p','l','a','s','h'};
+@@ -6334,7 +6334,8 @@
+     const char *sgi = getenv( "SteamGameId" );
+     unsigned int i;
+ 
+-    if (class_name->Buffer == (LPCWSTR)DESKTOP_CLASS_ATOM) return;
++    /* pHasWindowManager() needs the desktop window: explorer would wait for itself while creating it. */
++    if (is_desktop_class( class_name ) || is_message_class( class_name )) return;
+ 
+     for (i = 0; i < ARRAY_SIZE(workarounds); ++i)
+     {
