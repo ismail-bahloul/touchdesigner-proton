@@ -2,7 +2,7 @@
 
 A Proton build to run [TouchDesigner](https://derivative.ca) on Linux.
 
-It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 22 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together. Wine Mono and Gecko are left out, Wine offers to download them if a plugin needs .NET or HTML.
+It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 24 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together. Wine Mono and Gecko are left out, Wine offers to download them if a plugin needs .NET or HTML.
 
 > It was only tested on one PC so far. If you just want to use TouchDesigner, start with [TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux).
 
@@ -47,6 +47,7 @@ The result is in `/var/tmp/touchdesigner-proton/out`. Set `WORK` to use another 
 - [GloriousEggroll](https://github.com/GloriousEggroll/proton-ge-custom) for GE-Proton, and Valve, Wine, DXVK and everyone behind Proton.
 - [KitsuneDev](https://github.com/KitsuneDev/daw-proton-ge) for DAW-GE-Proton, the Proton that TouchDesigner-Linux 1.x uses with `--runner proton11`. Four of the patches come from there.
 - [SveSop](https://github.com/SveSop) for nvcuda and nvenc.
+- [Camstraps](https://github.com/Camstraps/wine-native-file-picker) for the desktop file dialogs.
 
 Not affiliated with Derivative, Valve or GE-Proton.
 

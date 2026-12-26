@@ -1,0 +1,567 @@
+Subject: [PATCH] comdlg32: Use the file dialog of the desktop
+
+Open, save and folder dialogs go through XDG Desktop Portal, so TouchDesigner
+shows the file dialog of KDE, GNOME, etc. with its shortcuts and previews.
+Wine's dialog stays when there is no portal, and for programs that add
+controls to the dialog or follow what happens in it.
+
+portal.c starts portal-file-chooser, that the proton script finds (see patch 02
+of Proton). Both come from wine-native-file-picker by Camstraps:
+https://github.com/Camstraps/wine-native-file-picker
+
+--- a/dlls/comdlg32/cdlg.h
++++ b/dlls/comdlg32/cdlg.h
+@@ -189,6 +189,24 @@
+ extern BOOL GetFileName31A( OPENFILENAMEA *lpofn, UINT dlgType );
+ extern BOOL GetFileName31W( OPENFILENAMEW *lpofn, UINT dlgType );
+ 
++/* File dialogs of the desktop (portal.c) */
++enum portal_kind { PORTAL_OPEN, PORTAL_SAVE, PORTAL_FOLDER };
++
++struct portal_request
++{
++    enum portal_kind kind;
++    BOOL multiple;
++    const WCHAR *title, *accept, *folder, *name;
++    const COMDLG_FILTERSPEC *filters;
++    UINT filter_count;
++    UINT filter;        /* index of the current one, updated with the answer */
++    WCHAR **paths;      /* the answer */
++    UINT path_count;
++};
++
++HRESULT portal_choose( struct portal_request *req, HWND owner );
++void portal_free_paths( struct portal_request *req );
++
+ #define ONOPEN_BROWSE 1
+ #define ONOPEN_OPEN   2
+ #define ONOPEN_SEARCH 3
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -3110,6 +3110,160 @@
+ }
+ 
+ /**************************************************************************
++ * The file dialog of the desktop, through portal.c
++ */
++
++/* The extension that the chosen file type wants, if the name does not have it. */
++static const WCHAR *portal_missing_ext(FileDialogImpl *This, UINT filter, const WCHAR *path, WCHAR *buf)
++{
++    const WCHAR *spec, *ext;
++
++    if(filter < This->filterspec_count)
++    {
++        spec = This->filterspecs[filter].pszSpec;
++        if(PathMatchSpecW(PathFindFileNameW(path), spec))
++        {
++            /* "*.*" also matches names without extension */
++            if(*PathFindExtensionW(path)) return NULL;
++        }
++        else if((ext = get_first_ext_from_spec(buf, spec)) && *ext)
++            return ext;
++    }
++    if(!This->default_ext || !This->default_ext[0] || *PathFindExtensionW(path)) return NULL;
++    swprintf(buf, MAX_PATH, L".%s", This->default_ext + (This->default_ext[0] == '.'));
++    return buf;
++}
++
++static HRESULT portal_set_results(FileDialogImpl *This, const struct portal_request *req)
++{
++    IShellItemArray *results;
++    LPITEMIDLIST *pidls;
++    IShellFolder *desktop;
++    HRESULT hr;
++    UINT i;
++
++    if(!(pidls = calloc(req->path_count, sizeof(*pidls)))) return E_OUTOFMEMORY;
++    if(SUCCEEDED(hr = SHGetDesktopFolder(&desktop)))
++    {
++        for(i = 0; i < req->path_count; i++)
++            if(!(pidls[i] = SHSimpleIDListFromPath(req->paths[i]))) hr = E_FAIL;
++        if(SUCCEEDED(hr))
++            hr = SHCreateShellItemArray(NULL, desktop, req->path_count, (PCUITEMID_CHILD_ARRAY)pidls, &results);
++        IShellFolder_Release(desktop);
++    }
++    for(i = 0; i < req->path_count; i++) ILFree(pidls[i]);
++    free(pidls);
++    if(FAILED(hr)) return hr;
++
++    if(This->psia_results) IShellItemArray_Release(This->psia_results);
++    This->psia_results = results;
++    if(This->psia_selection) IShellItemArray_Release(This->psia_selection);
++    This->psia_selection = results;
++    IShellItemArray_AddRef(results);
++    return S_OK;
++}
++
++/* Returns S_FALSE when Wine's own dialog has to be used. */
++static HRESULT portal_show(FileDialogImpl *This, HWND owner)
++{
++    struct portal_request req = {0};
++    WCHAR *folder = NULL, *name = NULL, *path, *new_path, buf[MAX_PATH], text[100];
++    const WCHAR *ext;
++    IShellItem *item;
++    HRESULT hr;
++    size_t len;
++
++    /* Programs that add controls or follow what the user does need a real window. */
++    if(This->ofn_mode || This->hmenu_opendropdown || !list_empty(&This->cctrls) || !list_empty(&This->events_clients))
++        return S_FALSE;
++    if(This->options & (FOS_NOVALIDATE | FOS_CREATEPROMPT | FOS_ALLNONSTORAGEITEMS)) return S_FALSE;
++    if(This->set_filename && wcspbrk(This->set_filename, L"*?<>|\"")) return S_FALSE;
++
++    if(This->dlg_type == ITEMDLG_TYPE_SAVE)
++    {
++        if(This->options & (FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT)) return S_FALSE;
++        req.kind = PORTAL_SAVE;
++    }
++    else req.kind = (This->options & FOS_PICKFOLDERS) ? PORTAL_FOLDER : PORTAL_OPEN;
++
++    req.multiple = !!(This->options & FOS_ALLOWMULTISELECT);
++    req.title = This->custom_title;
++    if(!req.title && LoadStringW(COMDLG32_hInstance, IDS_OPEN_FILE, text, ARRAY_SIZE(text))) req.title = text;
++    req.accept = This->custom_okbutton;
++    if(req.kind != PORTAL_FOLDER)
++    {
++        req.filters = This->filterspecs;
++        req.filter_count = This->filterspec_count;
++        req.filter = This->filetypeindex;
++    }
++
++    item = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
++    if(item && SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)))
++    {
++        folder = wcsdup(path);
++        CoTaskMemFree(path);
++    }
++    if(This->set_filename)
++    {
++        /* a full path also tells where to start */
++        name = wcsdup(PathFindFileNameW(This->set_filename));
++        if(!PathIsRelativeW(This->set_filename) && (path = wcsdup(This->set_filename)))
++        {
++            free(folder);
++            folder = path;
++            PathRemoveFileSpecW(folder);
++        }
++    }
++
++    for(;;)
++    {
++        req.folder = folder && PathIsDirectoryW(folder) ? folder : NULL;
++        req.name = name;
++        if((hr = portal_choose(&req, owner)) != S_OK) break;
++        if(req.kind != PORTAL_SAVE || !(ext = portal_missing_ext(This, req.filter, req.paths[0], buf))) break;
++
++        len = wcslen(req.paths[0]) + wcslen(ext) + 1;
++        if(!(new_path = HeapAlloc(GetProcessHeap(), 0, len * sizeof(WCHAR))))
++        {
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++        swprintf(new_path, len, L"%s%s", req.paths[0], ext);
++        HeapFree(GetProcessHeap(), 0, req.paths[0]);
++        req.paths[0] = new_path;
++
++        /* The desktop asks before it replaces a file, but it never saw this name. */
++        if(!(This->options & FOS_OVERWRITEPROMPT) || !PathFileExistsW(new_path)) break;
++        LoadStringW(COMDLG32_hInstance, IDS_OVERWRITEFILE, buf, ARRAY_SIZE(buf));
++        if(MessageBoxW(owner, buf, This->custom_title, MB_YESNO | MB_ICONEXCLAMATION) == IDYES) break;
++
++        free(folder);
++        free(name);
++        name = wcsdup(PathFindFileNameW(new_path));
++        if((folder = wcsdup(new_path))) PathRemoveFileSpecW(folder);
++        portal_free_paths(&req);
++    }
++
++    if(hr == S_OK && SUCCEEDED(hr = portal_set_results(This, &req)))
++    {
++        if(This->filterspec_count && req.kind != PORTAL_FOLDER)
++            IFileDialog2_SetFileTypeIndex(&This->IFileDialog2_iface, req.filter + 1);
++        IFileDialog2_SetFileName(&This->IFileDialog2_iface, PathFindFileNameW(req.paths[0]));
++        lstrcpynW(buf, req.paths[0], ARRAY_SIZE(buf));
++        if(req.kind != PORTAL_FOLDER) PathRemoveFileSpecW(buf);
++        if(SUCCEEDED(SHCreateItemFromParsingName(buf, NULL, &IID_IShellItem, (void **)&item)))
++        {
++            if(This->psi_folder) IShellItem_Release(This->psi_folder);
++            This->psi_folder = item;
++        }
++    }
++    portal_free_paths(&req);
++    free(folder);
++    free(name);
++    return hr;
++}
++
++/**************************************************************************
+  * IFileDialog implementation
+  */
+ static inline FileDialogImpl *impl_from_IFileDialog2(IFileDialog2 *iface)
+@@ -3238,10 +3392,13 @@
+ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
++    HRESULT hr;
+     TRACE("%p (%p)\n", iface, hwndOwner);
+ 
+     This->opendropdown_has_selection = FALSE;
+ 
++    if((hr = portal_show(This, hwndOwner)) != S_FALSE) return hr;
++
+     return create_dialog(This, hwndOwner);
+ }
+ 
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -21,4 +21,5 @@
+ 	pd32_landscape.svg \
+ 	pd32_nocollate.svg \
+ 	pd32_portrait.svg \
++	portal.c \
+ 	printdlg.c
+--- /dev/null
++++ b/dlls/comdlg32/portal.c
+@@ -0,0 +1,341 @@
++/*
++ * File dialogs of the desktop, through XDG Desktop Portal
++ *
++ * Adapted from wine-native-file-picker, Copyright 2026 Camstraps
++ * https://github.com/Camstraps/wine-native-file-picker
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <stdio.h>
++
++#define COBJMACROS
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "commdlg.h"
++#include "shobjidl.h"
++#include "wine/debug.h"
++
++#include "cdlg.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
++
++/* exit statuses of portal-file-chooser */
++#define CHOOSER_CHOSEN     0
++#define CHOOSER_CANCELLED 10
++
++#define MAX_ANSWER (4 << 20)
++
++struct args
++{
++    char **v;      /* ends with NULL */
++    UINT   count;
++    BOOL   failed;
++};
++
++/* "--option=value", so that a value is never taken for an option */
++static void add_arg( struct args *args, const char *option, const char *value )
++{
++    size_t len = strlen( option ) + strlen( value ) + 1;
++    char *arg, **v;
++
++    /* no fixed limit: TouchDesigner has a dialog with 89 file types */
++    if ((v = realloc( args->v, (args->count + 2) * sizeof(*v) ))) args->v = v;
++    if (!v || !(arg = malloc( len )))
++    {
++        args->failed = TRUE;
++        return;
++    }
++    snprintf( arg, len, "%s%s", option, value );
++    args->v[args->count++] = arg;
++    args->v[args->count] = NULL;
++}
++
++static void add_text( struct args *args, const char *option, const WCHAR *text )
++{
++    int len = WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, NULL, 0, NULL, NULL );
++    char *str;
++
++    if (!len || !(str = malloc( len )))
++    {
++        args->failed = TRUE;
++        return;
++    }
++    WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, str, len, NULL, NULL );
++    add_arg( args, option, str );
++    free( str );
++}
++
++static void add_path( struct args *args, const char *option, const WCHAR *path )
++{
++    char *str = wine_get_unix_file_name( path );
++
++    if (str) add_arg( args, option, str );
++    else args->failed = TRUE;
++    HeapFree( GetProcessHeap(), 0, str );
++}
++
++static void free_args( struct args *args )
++{
++    while (args->count) free( args->v[--args->count] );
++    free( args->v );
++    args->v = NULL;
++}
++
++static DWORD WINAPI chooser_thread( void *arg )
++{
++    return __wine_unix_spawnvp( arg, TRUE );
++}
++
++/* Run the chooser while the program keeps handling its messages, as in a modal dialog. */
++static DWORD run_chooser( char **argv, char **stop_argv, HWND owner, BOOL *running )
++{
++    HWND focus = NULL;
++    BOOL enabled = FALSE, stop = FALSE, quit = FALSE;
++    WPARAM quit_code = 0;
++    DWORD ret, status = ~0u;
++    HANDLE thread;
++    MSG msg;
++
++    *running = FALSE;
++    if (!(thread = CreateThread( NULL, 0, chooser_thread, argv, 0, NULL ))) return status;
++
++    if (owner && (enabled = IsWindowEnabled( owner )))
++    {
++        focus = GetFocus();
++        EnableWindow( owner, FALSE );
++    }
++    while (!stop)
++    {
++        ret = MsgWaitForMultipleObjectsEx( 1, &thread, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE );
++        if (ret == WAIT_OBJECT_0 || ret == WAIT_FAILED) break;
++        if (ret == WAIT_OBJECT_0 + 1 && PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
++        {
++            if (msg.message == WM_QUIT)
++            {
++                quit = stop = TRUE;
++                quit_code = msg.wParam;
++            }
++            else if (!CallMsgFilterW( &msg, MSGF_DIALOGBOX ))
++            {
++                TranslateMessage( &msg );
++                DispatchMessageW( &msg );
++            }
++        }
++        if (owner && !IsWindow( owner )) stop = TRUE;
++    }
++    if (stop)
++    {
++        __wine_unix_spawnvp( stop_argv, TRUE );
++        *running = WaitForSingleObject( thread, 3000 ) != WAIT_OBJECT_0;
++        status = CHOOSER_CANCELLED;
++    }
++    else GetExitCodeThread( thread, &status );
++    CloseHandle( thread );
++
++    if (enabled && IsWindow( owner ))
++    {
++        EnableWindow( owner, TRUE );
++        SetForegroundWindow( owner );
++        /* With X11 the window manager does it later. Wait, or a window that the program opens
++         * now would lose the keyboard to this one. */
++        for (ret = 0; ret < 100 && GetForegroundWindow() != owner; ret++)
++        {
++            Sleep( 5 );
++            PeekMessageW( &msg, NULL, 0, 0, PM_NOREMOVE );
++        }
++        if (IsWindow( focus )) SetFocus( focus );
++    }
++    if (quit) PostQuitMessage( quit_code );
++    return status;
++}
++
++/* Only what a Windows program can open: a drive letter and a valid name. */
++static BOOL is_usable( const struct portal_request *req, const WCHAR *path )
++{
++    size_t len = wcslen( path );
++    DWORD attrs;
++
++    if (len < 3 || path[1] != ':' || path[2] != '\\' || wcspbrk( path + 3, L"*?<>|\":/" )) return FALSE;
++    if (path[len - 1] == '.' || path[len - 1] == ' ') return FALSE;
++    attrs = GetFileAttributesW( path );
++    if (attrs == INVALID_FILE_ATTRIBUTES) return req->kind == PORTAL_SAVE;
++    return !(attrs & FILE_ATTRIBUTE_DIRECTORY) == (req->kind != PORTAL_FOLDER);
++}
++
++/* C: or Z: whenever possible. The other drives, like the S: that Proton makes for the folder
++ * of the game, can lead elsewhere the next time, and programs save these paths. */
++static WCHAR *get_dos_path( const struct portal_request *req, const char *unix_path )
++{
++    WCHAR *path = wine_get_dos_file_name( unix_path ), *z_path, *p;
++    int len;
++
++    if (!path || path[0] == 'C' || path[0] == 'c') return path;
++    len = MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, unix_path, -1, NULL, 0 );
++    if (!len || !(z_path = HeapAlloc( GetProcessHeap(), 0, (len + 2) * sizeof(WCHAR) ))) return path;
++    wcscpy( z_path, L"Z:" );
++    MultiByteToWideChar( CP_UTF8, 0, unix_path, -1, z_path + 2, len );
++    for (p = z_path; *p; p++) if (*p == '/') *p = '\\';
++    if (GetFileAttributesW( z_path ) == GetFileAttributesW( path ) && is_usable( req, z_path ))
++    {
++        HeapFree( GetProcessHeap(), 0, path );
++        return z_path;
++    }
++    HeapFree( GetProcessHeap(), 0, z_path );
++    return path;
++}
++
++/* "filter\0path\0path\0" */
++static BOOL read_answer( const WCHAR *file, struct portal_request *req )
++{
++    char *data = NULL, *p;
++    DWORD size, read;
++    UINT filter;
++    BOOL ret = FALSE;
++    HANDLE handle;
++
++    handle = CreateFileW( file, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                          NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL );
++    if (handle == INVALID_HANDLE_VALUE) return FALSE;
++    size = GetFileSize( handle, NULL );
++    if (!size || size > MAX_ANSWER || !(data = malloc( size ))) goto done;
++    if (!ReadFile( handle, data, size, &read, NULL ) || read != size || data[size - 1]) goto done;
++
++    if ((filter = atoi( data )) && filter <= req->filter_count) req->filter = filter - 1;
++    for (p = data; p < data + size; p++) if (!*p) req->path_count++;
++    if (!--req->path_count || !(req->paths = calloc( req->path_count, sizeof(*req->paths) ))) goto done;
++    req->path_count = 0;
++    for (p = data + strlen( data ) + 1; p < data + size; p += strlen( p ) + 1)
++    {
++        WCHAR *path = get_dos_path( req, p );
++
++        if (!path) goto done;
++        req->paths[req->path_count++] = path;
++        if (!is_usable( req, path ))
++        {
++            WARN( "%s is not usable\n", debugstr_w(path) );
++            goto done;
++        }
++    }
++    ret = TRUE;
++done:
++    free( data );
++    CloseHandle( handle );
++    return ret;
++}
++
++void portal_free_paths( struct portal_request *req )
++{
++    while (req->path_count) HeapFree( GetProcessHeap(), 0, req->paths[--req->path_count] );
++    free( req->paths );
++    req->paths = NULL;
++}
++
++/* The path of portal-file-chooser, set by the proton script. Without it: Wine's dialogs. */
++static char *get_chooser(void)
++{
++    DWORD len = GetEnvironmentVariableA( "WINE_PORTAL_FILE_CHOOSER", NULL, 0 );
++    char *path;
++
++    if (len < 2 || !(path = malloc( len ))) return NULL;
++    GetEnvironmentVariableA( "WINE_PORTAL_FILE_CHOOSER", path, len );
++    return path;
++}
++
++/* S_OK, ERROR_CANCELLED, or S_FALSE when the portal cannot do it and Wine's dialog has to. */
++HRESULT portal_choose( struct portal_request *req, HWND owner )
++{
++    static const char * const modes[] = { "open", "save", "directory" };
++    static LONG counter;
++    struct args *args = calloc( 1, sizeof(*args) ), stop = {0};
++    WCHAR token[64], temp[MAX_PATH], out[MAX_PATH + 80];
++    char *chooser = get_chooser(), number[32];
++    BOOL running = FALSE;
++    HRESULT hr = S_FALSE;
++    DWORD i, status;
++    HANDLE xid;
++
++    req->paths = NULL;
++    req->path_count = 0;
++    if (!args || !chooser) goto done;
++
++    swprintf( token, ARRAY_SIZE(token), L"%x-%x-%x-%I64x", GetCurrentProcessId(), GetCurrentThreadId(),
++              InterlockedIncrement( &counter ), GetTickCount64() );
++    if (!(i = GetTempPathW( MAX_PATH, temp )) || i >= MAX_PATH) goto done;
++    swprintf( out, ARRAY_SIZE(out), L"%sfile-chooser-%s", temp, token );
++
++    add_arg( args, chooser, "" );
++    add_arg( args, modes[req->kind], "" );
++    add_text( args, "--token=", token );
++    add_path( args, "--out=", out );
++    add_text( args, "--title=", req->title ? req->title : L"" );
++    if (req->accept && *req->accept) add_text( args, "--accept-label=", req->accept );
++    if (req->multiple) add_arg( args, "--multiple", "" );
++    if (req->folder) add_path( args, "--folder=", req->folder );
++    if (req->name && *req->name) add_text( args, "--name=", req->name );
++    for (i = 0; i < req->filter_count; i++)
++    {
++        const COMDLG_FILTERSPEC *spec = &req->filters[i];
++        size_t len = wcslen( spec->pszName ) + wcslen( spec->pszSpec ) + 2;
++        WCHAR *filter = malloc( len * sizeof(WCHAR) );
++
++        if (!filter) args->failed = TRUE;
++        else
++        {
++            swprintf( filter, len, L"%s|%s", spec->pszName, spec->pszSpec );
++            add_text( args, "--filter=", filter );
++            free( filter );
++        }
++    }
++    snprintf( number, sizeof(number), "%u", req->filter_count ? req->filter + 1 : 0 );
++    add_arg( args, "--filter-index=", number );
++    /* set by the X11 driver only: with Wayland the dialog has no parent */
++    if (owner && (xid = GetPropA( owner, "__wine_x11_whole_window" )))
++    {
++        snprintf( number, sizeof(number), "x11:%lx", HandleToULong( xid ));
++        add_arg( args, "--parent=", number );
++    }
++    add_arg( &stop, chooser, "" );
++    add_arg( &stop, "stop", "" );
++    add_text( &stop, "--token=", token );
++    if (args->failed || stop.failed) goto done;
++
++    status = run_chooser( args->v, stop.v, owner, &running );
++    TRACE( "status %lu\n", status );
++    if (status == CHOOSER_CANCELLED)
++    {
++        DeleteFileW( out );
++        hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++    }
++    else if (status == CHOOSER_CHOSEN && read_answer( out, req )) hr = S_OK;
++    else portal_free_paths( req );
++
++done:
++    free_args( &stop );
++    if (args && !running)  /* else still used by the thread */
++    {
++        free_args( args );
++        free( args );
++    }
++    free( chooser );
++    return hr;
++}

@@ -1,0 +1,490 @@
+Subject: [PATCH] Add portal-file-chooser, for the file dialog of the desktop
+
+A small client of XDG Desktop Portal, started by comdlg32 (patch 16 of Wine).
+It is bin/portal-file-chooser of wine-native-file-picker, unchanged:
+https://github.com/Camstraps/wine-native-file-picker
+
+PROTON_USE_PORTAL_FILE_DIALOG=0 brings back Wine's dialogs.
+
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -1906,6 +1906,13 @@
+ 
+ all-dist: $(DIST_COPY_TARGETS)
+ 
++PORTAL_FILE_CHOOSER_TARGET := $(DST_DIR)/bin/portal-file-chooser
++$(PORTAL_FILE_CHOOSER_TARGET): $(SRCDIR)/portal-file-chooser
++	mkdir -p $(dir $@)
++	install -m755 $< $@
++
++all-dist: $(PORTAL_FILE_CHOOSER_TARGET)
++
+ all-dist:
+ 	echo `date '+%s'` `GIT_DIR=$(abspath $(SRCDIR)/.git) git describe --tags` > $(DIST_VERSION)
+ 
+--- /dev/null
++++ b/portal-file-chooser
+@@ -0,0 +1,449 @@
++#!/usr/bin/python3 -I
++# SPDX-FileCopyrightText: 2026 Camstraps
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Asks the desktop for files through org.freedesktop.portal.FileChooser.
++
++Which dialog appears is up to xdg-desktop-portal and the user's configuration.
++Standard library only, because it also runs inside the Steam container.
++
++On success prints the chosen filter (1-based, 0 if unknown) and the paths, each
++followed by a NUL. Exit status: 0 chosen, 10 cancelled by the user, 2 no usable
++portal (use another dialog), 3 interrupted. Python itself uses 1 for its errors.
++
++"stop --token T" closes the dialog of the instance started with the same token.
++"""
++import os, sys
++
++
++def hide_arguments():
++    """Any user of the machine can read a command line, and this one tells what is being
++    chosen. Blanks all but the program and the mode, before anything slower happens."""
++    try:
++        with open("/proc/self/cmdline", "rb") as f:
++            shown = f.read()
++        with open("/proc/self/stat", "rb") as f:
++            start, end = map(int, f.read().rpartition(b")")[2].split()[45:47])  # arg_start, arg_end
++        parts = shown.split(b"\0")[:-1]
++        keep = sum(len(p) + 1 for p in parts[:len(parts) - len(sys.argv[2:])])
++        if end - start == len(shown) and len(sys.argv) > 2:
++            with open("/proc/self/mem", "r+b", buffering=0) as f:
++                f.seek(start + keep)
++                f.write(bytes(end - start - keep))
++    except (OSError, ValueError):
++        pass  # not essential
++
++
++if __name__ == "__main__":
++    hide_arguments()
++
++import argparse, secrets, select, signal, socket, struct, time
++from urllib.parse import unquote_to_bytes
++
++PORTAL, PATH = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
++CHOOSER, REQUEST = "org.freedesktop.portal.FileChooser", "org.freedesktop.portal.Request"
++BACKENDS = "org.freedesktop.impl.portal"
++CHOSEN, CANCELLED, UNAVAILABLE, INTERRUPTED = 0, 10, 2, 3
++TOO_FAST = 0.5  # seconds; no user closes a dialog that soon after it was asked for
++MAX_MESSAGE = 1 << 24
++
++
++class Unavailable(Exception):
++    pass
++
++
++class Interrupted(Exception):
++    pass
++
++
++# --- D-Bus wire format -----------------------------------------------------------
++
++ALIGN = dict(y=1, b=4, n=2, q=2, i=4, u=4, x=8, t=8, d=8, h=4, s=4, o=4, g=1, a=4, v=1, **{"(": 8, "{": 8})
++FIXED = dict(y="B", b="I", n="h", q="H", i="i", u="I", x="q", t="Q", d="d", h="I")
++
++
++def split(sig):
++    """'a{sv}u' -> ['a{sv}', 'u']"""
++    out, i = [], 0
++    while i < len(sig):
++        start = i
++        while sig[i] == "a":
++            i += 1
++        depth = 0
++        while True:
++            depth += (sig[i] in "({") - (sig[i] in ")}")
++            i += 1
++            if not depth:
++                break
++        out.append(sig[start:i])
++    return out
++
++
++class Writer:
++    def __init__(self):
++        self.data = bytearray()
++
++    def pad(self, n):
++        self.data += bytes(-len(self.data) % n)
++
++    def put(self, sig, value):
++        kind = sig[0]
++        self.pad(ALIGN[kind])
++        if kind in FIXED:
++            self.data += struct.pack("<" + FIXED[kind], value)
++        elif kind in "sog":
++            raw = value if isinstance(value, bytes) else value.encode()
++            self.data += struct.pack("<B" if kind == "g" else "<I", len(raw)) + raw + b"\0"
++        elif kind == "v":
++            self.put("g", value[0])
++            self.put(*value)
++        elif kind == "a":
++            at = len(self.data)
++            self.data += bytes(4)
++            self.pad(ALIGN[sig[1]])
++            start = len(self.data)
++            for item in value.items() if isinstance(value, dict) else value:
++                self.put(sig[1:], item)
++            struct.pack_into("<I", self.data, at, len(self.data) - start)
++        else:
++            for part, item in zip(split(sig[1:-1]), value):
++                self.put(part, item)
++
++
++class Reader:
++    def __init__(self, data, order):
++        self.data, self.order, self.at = data, order, 0
++
++    def pad(self, n):
++        self.at += -self.at % n
++
++    def raw(self, n):
++        if self.at + n > len(self.data):
++            raise ValueError("truncated D-Bus message")
++        self.at += n
++        return self.data[self.at - n:self.at]
++
++    def get(self, sig):
++        kind = sig[0]
++        self.pad(ALIGN[kind])
++        if kind in FIXED:
++            fmt = self.order + FIXED[kind]
++            return struct.unpack(fmt, self.raw(struct.calcsize(fmt)))[0]
++        if kind in "sog":
++            size = self.get("y" if kind == "g" else "u")
++            return self.raw(size + 1)[:-1].decode("utf-8", "surrogateescape")
++        if kind == "v":
++            return self.get(self.get("g"))
++        if kind == "a":
++            size = self.get("u")
++            self.pad(ALIGN[sig[1]])
++            end, items = self.at + size, []
++            while self.at < end:
++                items.append(self.get(sig[1:]))
++            return dict(items) if sig[1] == "{" else items
++        return tuple(self.get(part) for part in split(sig[1:-1]))
++
++
++class Bus:
++    """Just enough of a D-Bus client: calls, and signals from the portal."""
++
++    def __init__(self, interrupted):
++        self.interrupted, self.serial, self.buffer, self.signals = interrupted, 0, b"", []
++        address = os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path=/run/user/{os.getuid()}/bus"
++        error = "no usable D-Bus address"
++        for one in address.split(";"):
++            transport, _, options = one.partition(":")
++            options = dict(o.split("=", 1) for o in options.split(",") if "=" in o)
++            name = unquote_to_bytes(options.get("path", "")) or b"\0" + unquote_to_bytes(options.get("abstract", ""))
++            if transport != "unix" or name == b"\0":
++                continue
++            try:
++                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++                self.sock.settimeout(5)
++                self.sock.connect(name)
++                self.sock.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
++                if not self.sock.recv(4096).startswith(b"OK "):
++                    raise OSError("authentication refused")
++                self.sock.sendall(b"BEGIN\r\n")
++                break
++            except OSError as e:
++                error = e
++        else:
++            raise Unavailable(f"session bus: {error}")
++        self.name = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello")[0]
++
++    def send(self, dest, path, interface, member, sig="", *args):
++        body = Writer()
++        for part, value in zip(split(sig), args):
++            body.put(part, value)
++        self.serial += 1
++        fields = [(1, ("o", path)), (2, ("s", interface)), (3, ("s", member)), (6, ("s", dest))]
++        if sig:
++            fields.append((8, ("g", sig)))
++        head = Writer()
++        head.data += struct.pack("<cBBBII", b"l", 1, 0, 1, len(body.data), self.serial)
++        head.put("a(yv)", fields)
++        head.pad(8)
++        self.sock.sendall(head.data + body.data)
++        return self.serial
++
++    def message(self):
++        """One buffered message as (type, fields, body), or None."""
++        if len(self.buffer) < 16:
++            return None
++        order = "<" if self.buffer[:1] == b"l" else ">"
++        body, _, fields = struct.unpack_from(order + "III", self.buffer, 4)
++        start = 16 + fields + -fields % 8
++        if start + body > MAX_MESSAGE:
++            raise ValueError("oversized D-Bus message")
++        if len(self.buffer) < start + body:
++            return None
++        head = Reader(self.buffer[:start], order)
++        head.at = 12
++        fields = dict(head.get("a(yv)"))
++        reader = Reader(self.buffer[start:start + body], order)
++        kind = self.buffer[1]
++        self.buffer = self.buffer[start + body:]
++        return kind, fields, [reader.get(s) for s in split(fields.get(8, ""))]
++
++    def receive(self, deadline=None):
++        """Next message; raises TimeoutError, Interrupted or Unavailable."""
++        while True:
++            message = self.message()
++            if message:
++                return message
++            self.interrupted()
++            wait = 1 if deadline is None else min(1, deadline - time.monotonic())
++            if wait <= 0:
++                raise TimeoutError("no answer from the portal")
++            ready = select.select([self.sock, self.interrupted.listener], [], [], wait)[0]
++            if self.sock in ready:
++                data = self.sock.recv(65536)
++                if not data:
++                    raise Unavailable("the session bus closed the connection")
++                self.buffer += data
++
++    def call(self, *args, timeout=10):
++        serial, deadline = self.send(*args), time.monotonic() + timeout
++        while True:
++            kind, fields, body = self.receive(deadline)
++            if kind == 4:
++                self.signals.append((fields, body))
++            elif fields.get(5) == serial:
++                if kind == 3:
++                    raise Unavailable(f"{fields.get(4)}: {body[0] if body else ''}")
++                return body
++
++    def signal(self):
++        while not self.signals:
++            kind, fields, body = self.receive()
++            if kind == 4:
++                self.signals.append((fields, body))
++        return self.signals.pop(0)
++
++
++# --- requests ----------------------------------------------------------------------
++
++def pattern(windows):
++    """Windows patterns ignore case, portal patterns do not."""
++    return "".join(f"[{c.lower()}{c.upper()}]" if len(c.lower()) == len(c.upper()) == 1 and c.lower() != c.upper()
++                   else f"[{c}]" if c in "[]" else c for c in windows)
++
++
++def parse_filter(text):
++    label, _, patterns = text.rpartition("|")
++    found = []
++    for p in filter(None, map(str.strip, patterns.split(";"))):
++        if p.endswith(".*"):  # also matches names without a dot
++            found.append(pattern(p[:-2]))
++            if p == "*.*":
++                continue
++        found.append(pattern(p))
++    return (label or patterns, [(0, p) for p in found or ["*"]])
++
++
++def on_host(folder):
++    """The folder as the desktop sees it, without the links of a Wine prefix."""
++    real = os.path.realpath(os.fsencode(folder))
++    return real[len(b"/run/host"):] if real.startswith(b"/run/host/") else real
++
++
++def visible(path, saving):
++    """The path as this process sees it: the Steam container shows the host's /usr,
++    /etc... under /run/host."""
++    for candidate in (path, b"/run/host" + path):
++        if os.path.lexists(os.path.dirname(candidate) if saving else candidate):
++            return candidate
++    raise Unavailable(f"{os.fsdecode(path)} is not reachable from here")
++
++
++def choose(a, interrupted):
++    bus = Bus(interrupted)
++    token = "chooser_" + secrets.token_hex(8)
++    handle = f"{PATH}/request/{bus.name[1:].replace('.', '_')}/{token}"
++
++    def watch(rule):
++        bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", rule)
++    # subscribed before asking, so that no answer can be missed
++    watch(f"type='signal',sender='{PORTAL}',interface='{REQUEST}',path_namespace='{PATH}/request'")
++    watch(f"type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{PORTAL}'")
++    watch(f"type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='{BACKENDS}'")
++
++    saving = a.mode == "save"
++    options = {"handle_token": ("s", token), "modal": ("b", True)}
++    if a.accept_label:
++        # Windows marks the shortcut letter with "&", portals with "_"
++        label = a.accept_label.replace("_", "__").replace("&&", "\0").replace("&", "_").replace("\0", "&")
++        options["accept_label"] = ("s", label)
++    if a.mode == "directory":
++        # older portals would ignore the option and offer files
++        version = bus.call(PORTAL, PATH, "org.freedesktop.DBus.Properties", "Get", "ss", CHOOSER, "version")[0]
++        if version < 3:
++            raise Unavailable("this portal cannot choose folders")
++        options["directory"] = ("b", True)
++    if a.multiple and not saving:
++        options["multiple"] = ("b", True)
++    if a.folder:
++        options["current_folder"] = ("ay", on_host(a.folder) + b"\0")
++    if a.name and saving:
++        options["current_name"] = ("s", a.name)
++    filters = [parse_filter(f) for f in a.filter] if a.mode != "directory" else []
++    if filters:
++        options["filters"] = ("a(sa(us))", filters)
++        if 0 < a.filter_index <= len(filters):
++            options["current_filter"] = ("(sa(us))", filters[a.filter_index - 1])
++
++    asked, backend_lost, since = False, False, time.monotonic()
++    try:
++        try:
++            given = bus.call(PORTAL, PATH, CHOOSER, "SaveFile" if saving else "OpenFile", "ssa{sv}",
++                             a.parent, a.title, options)[0]
++        except TimeoutError:
++            asked = True  # a late dialog must not stay behind
++            raise
++        asked, handle = True, given
++        while True:
++            fields, body = bus.signal()
++            if fields.get(3) == "NameOwnerChanged" and body[0] == PORTAL and body[1]:
++                raise Unavailable("the portal stopped")
++            if fields.get(3) == "NameOwnerChanged" and body[0].startswith(BACKENDS) and body[1]:
++                backend_lost = True
++            if fields.get(3) == "Response" and fields.get(1) == handle:
++                asked = False
++                break
++    finally:
++        if asked:
++            try:
++                bus.send(PORTAL, handle, REQUEST, "Close")
++            except OSError:
++                pass
++    code, results = body
++    if code == 1:
++        return CANCELLED, None
++    if code:
++        # "Ended in some other way". Some desktops say so when the user closes the window, and
++        # the portal itself when the dialog could not be shown or crashed.
++        names = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames")[0]
++        for fields, body in bus.signals:
++            backend_lost |= fields.get(3) == "NameOwnerChanged" and body[0].startswith(BACKENDS) and bool(body[1])
++        if backend_lost or time.monotonic() - since < TOO_FAST or not any(n.startswith(BACKENDS) for n in names):
++            raise Unavailable("the file dialog failed")
++        return CANCELLED, None
++    uris = results.get("uris") or []
++    if not uris or any(not u.startswith("file:///") for u in uris):
++        raise Unavailable(f"unusable answer: {uris}")
++    paths = [visible(unquote_to_bytes(u[7:].encode("utf-8", "surrogateescape")), saving) for u in uris]
++    chosen = results.get("current_filter")
++    same = [i for i, f in enumerate(filters, 1) if chosen and f[0] == chosen[0] and f[1] == [tuple(p) for p in chosen[1]]]
++    index = a.filter_index if a.filter_index in same else same[0] if same else 0
++    return CHOSEN, b"".join(p + b"\0" for p in [str(index).encode(), *paths])
++
++
++class Interruption:
++    """Raises Interrupted when called, once something asked this process to stop: a signal,
++    "stop" with its token, or the end of the application."""
++
++    def __init__(self, token):
++        self.asked, self.parent = False, os.getppid()
++        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
++            signal.signal(s, self.stop)
++        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        self.listener.bind(address(token or secrets.token_hex(16)))
++        self.listener.listen()
++        self.listener.setblocking(False)
++
++    def stop(self, *_):
++        self.asked = True
++
++    def __call__(self):
++        try:
++            peer = self.listener.accept()[0]
++            uid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
++            self.asked |= uid == os.getuid()
++        except BlockingIOError:
++            pass
++        if self.asked or os.getppid() != self.parent:
++            raise Interrupted
++
++
++def address(token):
++    return b"\0portal-file-chooser-" + token.encode()  # abstract: leaves no file
++
++
++def stop(token):
++    """The other instance may still be starting."""
++    for _ in range(20):
++        try:
++            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
++                s.connect(address(token))
++                return CHOSEN
++        except OSError:
++            time.sleep(0.05)
++    return UNAVAILABLE
++
++
++def write(path, data):
++    """A new file only, readable by nobody else, complete or absent."""
++    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
++    try:
++        with open(fd, "wb") as f:
++            f.write(data)
++    except OSError:
++        os.unlink(path)
++        raise
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("mode", choices=("open", "save", "directory", "stop"))
++    parser.add_argument("--multiple", action="store_true")
++    parser.add_argument("--title", default="")
++    parser.add_argument("--accept-label", default="", help="text of the button, \"&\" before its shortcut letter")
++    parser.add_argument("--parent", default="", help="window identifier, as defined by the portal")
++    parser.add_argument("--folder", help="where to start")
++    parser.add_argument("--name", help="suggested file name (save)")
++    parser.add_argument("--filter", action="append", default=[], metavar="LABEL|*.a;*.b")
++    parser.add_argument("--filter-index", type=int, default=0, metavar="N", help="initial filter, from 1")
++    parser.add_argument("--out", help="write the result to this file instead of standard output")
++    parser.add_argument("--token", default="", help="name by which \"stop\" finds this instance")
++    a = parser.parse_args()
++    if a.mode == "stop":
++        sys.exit(stop(a.token))
++
++    try:
++        status, result = choose(a, Interruption(a.token))
++        if result is not None:
++            if a.out:
++                write(a.out, result)
++            else:
++                sys.stdout.buffer.write(result)
++                sys.stdout.flush()
++    except Interrupted:
++        status = INTERRUPTED
++    except Exception as e:  # whatever happens, the caller must be able to go on
++        print(f"portal-file-chooser: {e or type(e).__name__}", file=sys.stderr)
++        status = UNAVAILABLE
++    sys.exit(status)
++
++
++if __name__ == "__main__":
++    main()
+--- a/proton
++++ b/proton
+@@ -2749,6 +2749,11 @@
+         if "noopwrx11" in self.compat_config and "wayland" not in self.compat_config:
+             self.env["WINE_DISABLE_VULKAN_OPWR"] = "1"
+ 
++        # File dialogs of the desktop, through XDG Desktop Portal
++        chooser = g_proton.bin_dir + "portal-file-chooser"
++        if self.env.get("PROTON_USE_PORTAL_FILE_DIALOG", "1") != "0" and file_exists(chooser, follow_symlinks=True):
++            self.env["WINE_PORTAL_FILE_CHOOSER"] = chooser
++
+         if "PROTON_USE_XALIA" not in self.env:
+             if "noxalia" in self.compat_config:
+                 self.env["PROTON_USE_XALIA"] = "0"
