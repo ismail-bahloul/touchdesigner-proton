@@ -4,11 +4,11 @@ A Proton build to run [TouchDesigner](https://derivative.ca) on Linux.
 
 It is [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) 11-19 plus 26 small patches for what TouchDesigner needs: shared textures, NVIDIA TOPs, Engine COMP, webcam, fonts. No DLL to swap by hand, everything is built together. Wine Mono and Gecko are left out, Wine offers to download them if a plugin needs .NET or HTML.
 
-> It was only tested on one PC so far. If you just want to use TouchDesigner, start with [TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux).
+> If you just want to use TouchDesigner, start with [TouchDesigner-Linux](https://github.com/ismail-bahloul/TouchDesigner-Linux).
 
 ## What was tested
 
-TouchDesigner 2025.33230 and 2025.33500 on CachyOS, on a hybrid laptop.
+TouchDesigner 2025.33230 to 2025.33550 on CachyOS, on a hybrid laptop.
 
 | | NVIDIA RTX 3070 Laptop | AMD iGPU (RADV) |
 |---|---|---|
@@ -21,7 +21,9 @@ TouchDesigner 2025.33230 and 2025.33500 on CachyOS, on a hybrid laptop.
 
 Also tested, 3 hours of a busy project on each GPU, and on NVIDIA only: audio, MIDI, VST3, Touch In and Out, a second screen.
 
-Not tested: Intel GPUs, desktop AMD cards, other distros.
+Screen Grab on Wayland was tested on KDE, and on niri by a user with an Intel GPU and an RTX 5050.
+
+Not tested: rendering on Intel, desktop AMD cards, GNOME, Sway.
 
 ## Use it
 
