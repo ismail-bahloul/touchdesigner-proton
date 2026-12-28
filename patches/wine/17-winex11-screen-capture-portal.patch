@@ -1,0 +1,1109 @@
+Subject: [PATCH] winex11: Read the screen on Wayland through the desktop portal
+
+The root window of Xwayland is always black, so the Screen Grab TOP was too.
+When a program reads the screen, ask org.freedesktop.portal.ScreenCast for it:
+the desktop shows its window to choose a monitor, then the frames come from
+PipeWire and are copied over the black image.
+
+Desktops that only send GPU buffers, like niri, are read back with EGL.
+
+Nothing changes on X11, and nothing is asked until a program reads the screen.
+The capture stops 10 seconds after the last read. When the user allows it, the
+next launches don't ask again (.screencast-token in the prefix).
+PROTON_USE_PORTAL_SCREENCAST=0 turns it off.
+
+--- a/dlls/winex11.drv/Makefile.in
++++ b/dlls/winex11.drv/Makefile.in
+@@ -1,6 +1,6 @@
+ MODULE    = winex11.drv
+ UNIXLIB   = winex11.so
+-UNIX_CFLAGS  = $(X_CFLAGS)
++UNIX_CFLAGS  = $(X_CFLAGS) $(DBUS_CFLAGS) $(PIPEWIRE_CFLAGS)
+ UNIX_LIBS    = -lwin32u $(X_LIBS) $(PTHREAD_LIBS) -lm
+ 
+ SOURCES = \
+@@ -18,6 +18,7 @@
+ 	opengl.c \
+ 	palette.c \
+ 	pen.c \
++	screencast.c \
+ 	version.rc \
+ 	vulkan.c \
+ 	window.c \
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1387,6 +1387,9 @@
+ 
+     if (!image) return ERROR_OUTOFMEMORY;
+ 
++    if (physdev->drawable == root_window)
++        screencast_read( image, physdev->dc_rect.left + x, physdev->dc_rect.top + y );
++
+     info->bmiHeader.biWidth     = width;
+     info->bmiHeader.biHeight    = -height;
+     info->bmiHeader.biSizeImage = height * image->bytes_per_line;
+--- a/dlls/winex11.drv/screencast.c
++++ b/dlls/winex11.drv/screencast.c
+@@ -0,0 +1,1052 @@
++/*
++ * Read the screen on Wayland, through the desktop portal
++ *
++ * Copyright 2026 Ismaïl Bahloul
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* On Wayland the root window of Xwayland is always black. When a program reads
++ * it, a thread asks org.freedesktop.portal.ScreenCast for the screen: the user
++ * chooses a monitor in the window of their desktop, then PipeWire sends the
++ * frames. The last one is copied over the black image.
++ *
++ * Most desktops can send plain memory. Some, like niri, only send GPU buffers:
++ * these are read back with EGL.
++ *
++ * Reading never waits: the image stays black until the first frame. The capture
++ * stops when nothing has read the screen for a few seconds.
++ *
++ * The threads here are not Wine threads: no Wine call or trace in them. */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#if defined(SONAME_LIBDBUS_1) && defined(__has_include)
++# if __has_include(<pipewire/pipewire.h>) && __has_include(<EGL/egl.h>) && __has_include(<GLES2/gl2.h>)
++#  include <dbus/dbus.h>
++#  pragma GCC diagnostic push
++#  pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
++#  include <pipewire/pipewire.h>
++#  include <spa/param/video/format-utils.h>
++#  pragma GCC diagnostic pop
++#  define EGL_NO_X11
++#  include <EGL/egl.h>
++#  include <EGL/eglext.h>
++#  include <GLES2/gl2.h>
++#  include <GLES2/gl2ext.h>
++#  define HAVE_SCREENCAST 1
++# endif
++#endif
++
++#include "x11drv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
++
++#ifdef HAVE_SCREENCAST
++
++#define IDLE_SECONDS   10    /* stop the capture after that long without a read */
++#define MIN_PIXELS     10000 /* a color picker reads a few pixels: don't ask for that */
++
++#define MAX_GPUS       8
++#define MAX_MODIFIERS  128
++#define MAX_PLANES     4
++
++#define DRM_XRGB8888   0x34325258
++#define DRM_ARGB8888   0x34325241
++#define DRM_MOD_INVALID 0x00ffffffffffffffull
++
++#define PORTAL_NAME    "org.freedesktop.portal.Desktop"
++#define PORTAL_PATH    "/org/freedesktop/portal/desktop"
++#define CAST_IFACE     "org.freedesktop.portal.ScreenCast"
++#define REQUEST_IFACE  "org.freedesktop.portal.Request"
++#define SESSION_IFACE  "org.freedesktop.portal.Session"
++
++#define DBUS_FUNCS \
++    DO_FUNC(dbus_bus_add_match); \
++    DO_FUNC(dbus_bus_get_private); \
++    DO_FUNC(dbus_bus_get_unique_name); \
++    DO_FUNC(dbus_connection_close); \
++    DO_FUNC(dbus_connection_flush); \
++    DO_FUNC(dbus_connection_get_is_connected); \
++    DO_FUNC(dbus_connection_pop_message); \
++    DO_FUNC(dbus_connection_read_write); \
++    DO_FUNC(dbus_connection_send); \
++    DO_FUNC(dbus_connection_send_with_reply_and_block); \
++    DO_FUNC(dbus_connection_set_exit_on_disconnect); \
++    DO_FUNC(dbus_connection_unref); \
++    DO_FUNC(dbus_message_append_args); \
++    DO_FUNC(dbus_message_get_args); \
++    DO_FUNC(dbus_message_get_path); \
++    DO_FUNC(dbus_message_is_signal); \
++    DO_FUNC(dbus_message_iter_append_basic); \
++    DO_FUNC(dbus_message_iter_close_container); \
++    DO_FUNC(dbus_message_iter_get_arg_type); \
++    DO_FUNC(dbus_message_iter_get_basic); \
++    DO_FUNC(dbus_message_iter_init); \
++    DO_FUNC(dbus_message_iter_init_append); \
++    DO_FUNC(dbus_message_iter_next); \
++    DO_FUNC(dbus_message_iter_open_container); \
++    DO_FUNC(dbus_message_iter_recurse); \
++    DO_FUNC(dbus_message_new_method_call); \
++    DO_FUNC(dbus_message_unref); \
++    DO_FUNC(dbus_threads_init_default)
++
++#define PIPEWIRE_FUNCS \
++    DO_FUNC(pw_context_connect_fd); \
++    DO_FUNC(pw_context_destroy); \
++    DO_FUNC(pw_context_new); \
++    DO_FUNC(pw_core_disconnect); \
++    DO_FUNC(pw_init); \
++    DO_FUNC(pw_properties_new); \
++    DO_FUNC(pw_stream_add_listener); \
++    DO_FUNC(pw_stream_connect); \
++    DO_FUNC(pw_stream_dequeue_buffer); \
++    DO_FUNC(pw_stream_destroy); \
++    DO_FUNC(pw_stream_new); \
++    DO_FUNC(pw_stream_queue_buffer); \
++    DO_FUNC(pw_stream_set_active); \
++    DO_FUNC(pw_stream_update_params); \
++    DO_FUNC(pw_thread_loop_destroy); \
++    DO_FUNC(pw_thread_loop_get_loop); \
++    DO_FUNC(pw_thread_loop_lock); \
++    DO_FUNC(pw_thread_loop_new); \
++    DO_FUNC(pw_thread_loop_start); \
++    DO_FUNC(pw_thread_loop_stop); \
++    DO_FUNC(pw_thread_loop_unlock)
++
++#define DO_FUNC(f) static typeof(f) *p_##f
++DBUS_FUNCS;
++PIPEWIRE_FUNCS;
++#undef DO_FUNC
++
++enum cast_state
++{
++    CAST_IDLE,      /* no capture */
++    CAST_RUNNING,   /* the thread is asking the portal or receiving frames */
++    CAST_REFUSED,   /* the user said no, or there is no portal: don't ask in a loop */
++};
++
++/* What the program reads. The mutex protects all of it. */
++static pthread_mutex_t cast_mutex = PTHREAD_MUTEX_INITIALIZER;
++static enum cast_state cast_state;
++static time_t last_read;
++static UINT32 *frame;           /* the last frame, 0x00rrggbb, no padding */
++static int frame_width, frame_height;
++static int monitor_x, monitor_y, monitor_width, monitor_height;  /* from the portal, width 0 when unknown */
++
++/* The GPUs that can read the buffers of the desktop. Only the PipeWire loop of the
++ * capture uses them, and open_gpus() before it starts. Kept for the next capture. */
++struct gpu
++{
++    EGLDisplay display;
++    EGLContext context;
++};
++static pthread_mutex_t gpu_mutex = PTHREAD_MUTEX_INITIALIZER;  /* held while EGL works */
++static struct gpu gpus[MAX_GPUS];
++static int gpu_count = -1, last_gpu;
++static UINT64 modifiers[MAX_MODIFIERS];
++static int modifier_count;
++
++/* A capture. Only its own thread uses it, and the PipeWire loop for the last part. */
++struct cast
++{
++    DBusConnection *conn;
++    char *session;
++    unsigned int counter;
++    UINT32 node;
++    BOOL closed;                /* the user stopped the capture from the desktop */
++
++    struct pw_thread_loop *loop;
++    struct pw_context *context;
++    struct pw_core *core;
++    struct pw_stream *stream;
++    struct spa_hook listener;
++    struct spa_video_info_raw format;
++    BOOL got_frame;             /* protected by the lock of the loop */
++    UINT32 *pixels;             /* what the GPU gives back */
++    size_t pixels_size;
++};
++
++static time_t now(void)
++{
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return ts.tv_sec;
++}
++
++static BOOL load_libraries(void)
++{
++    static int loaded = -1;
++    void *dbus, *pipewire;
++
++    if (loaded != -1) return loaded;
++    loaded = 0;
++    if (!(dbus = dlopen( SONAME_LIBDBUS_1, RTLD_NOW ))) return FALSE;
++    if (!(pipewire = dlopen( "libpipewire-0.3.so.0", RTLD_NOW ))) return FALSE;
++#define DO_FUNC(f) if (!(p_##f = dlsym( dbus, #f ))) return FALSE
++    DBUS_FUNCS;
++#undef DO_FUNC
++#define DO_FUNC(f) if (!(p_##f = dlsym( pipewire, #f ))) return FALSE
++    PIPEWIRE_FUNCS;
++#undef DO_FUNC
++    if (!p_dbus_threads_init_default()) return FALSE;
++    p_pw_init( NULL, NULL );
++    return (loaded = 1);
++}
++
++/**********************************************************************
++ * GPU buffers
++ */
++
++#define EGL_FUNCS \
++    DO_FUNC(eglBindAPI); \
++    DO_FUNC(eglCreateContext); \
++    DO_FUNC(eglDestroyContext); \
++    DO_FUNC(eglInitialize); \
++    DO_FUNC(eglMakeCurrent); \
++    DO_FUNC(eglQueryString)
++
++#define EGL_EXT_FUNCS \
++    DO_FUNC(PFNEGLQUERYDEVICESEXTPROC, eglQueryDevicesEXT); \
++    DO_FUNC(PFNEGLGETPLATFORMDISPLAYEXTPROC, eglGetPlatformDisplayEXT); \
++    DO_FUNC(PFNEGLQUERYDMABUFMODIFIERSEXTPROC, eglQueryDmaBufModifiersEXT); \
++    DO_FUNC(PFNEGLCREATEIMAGEKHRPROC, eglCreateImageKHR); \
++    DO_FUNC(PFNEGLDESTROYIMAGEKHRPROC, eglDestroyImageKHR); \
++    DO_FUNC(PFNGLEGLIMAGETARGETTEXTURE2DOESPROC, glEGLImageTargetTexture2DOES); \
++    DO_FUNC(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer); \
++    DO_FUNC(PFNGLBINDTEXTUREPROC, glBindTexture); \
++    DO_FUNC(PFNGLCHECKFRAMEBUFFERSTATUSPROC, glCheckFramebufferStatus); \
++    DO_FUNC(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers); \
++    DO_FUNC(PFNGLDELETETEXTURESPROC, glDeleteTextures); \
++    DO_FUNC(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D); \
++    DO_FUNC(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers); \
++    DO_FUNC(PFNGLGENTEXTURESPROC, glGenTextures); \
++    DO_FUNC(PFNGLGETERRORPROC, glGetError); \
++    DO_FUNC(PFNGLREADPIXELSPROC, glReadPixels)
++
++#define DO_FUNC(f) static typeof(f) *p_##f
++EGL_FUNCS;
++#undef DO_FUNC
++#define DO_FUNC(t, f) static t p_##f
++EGL_EXT_FUNCS;
++#undef DO_FUNC
++
++static void add_modifier( UINT64 modifier )
++{
++    int i;
++    for (i = 0; i < modifier_count; i++) if (modifiers[i] == modifier) return;
++    if (modifier_count < MAX_MODIFIERS) modifiers[modifier_count++] = modifier;
++}
++
++static void add_gpu( EGLDeviceEXT device )
++{
++    static const EGLint attribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
++    struct gpu *gpu = &gpus[gpu_count];
++    EGLuint64KHR list[MAX_MODIFIERS];
++    EGLBoolean external[MAX_MODIFIERS];
++    const char *extensions;
++    EGLint i, count = 0;
++
++    if (!(gpu->display = p_eglGetPlatformDisplayEXT( EGL_PLATFORM_DEVICE_EXT, device, NULL ))) return;
++    if (!p_eglInitialize( gpu->display, NULL, NULL )) return;
++    if (!(extensions = p_eglQueryString( gpu->display, EGL_EXTENSIONS ))) return;
++    if (!strstr( extensions, "EGL_EXT_image_dma_buf_import_modifiers" ) ||
++        !strstr( extensions, "EGL_KHR_no_config_context" ) ||
++        !strstr( extensions, "EGL_KHR_surfaceless_context" ))
++        return;
++    if (!p_eglQueryDmaBufModifiersEXT( gpu->display, DRM_XRGB8888, MAX_MODIFIERS, list, external, &count )) return;
++    gpu->context = p_eglCreateContext( gpu->display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attribs );
++    if (gpu->context == EGL_NO_CONTEXT) return;
++    /* the external ones can't be read back */
++    for (i = 0; i < count; i++) if (!external[i]) add_modifier( list[i] );
++    gpu_count++;
++}
++
++/* The GPU driver frees its data when the process exits: wait for the frame being read,
++ * and keep the mutex so that no other one starts. */
++static void stop_gpus(void)
++{
++    pthread_mutex_lock( &gpu_mutex );
++}
++
++static void open_gpus(void)
++{
++    typeof(eglGetProcAddress) *p_eglGetProcAddress;
++    EGLDeviceEXT devices[MAX_GPUS];
++    EGLint i, count = 0;
++    void *egl;
++
++    if (gpu_count != -1) return;
++    gpu_count = 0;
++    if (!(egl = dlopen( "libEGL.so.1", RTLD_NOW ))) return;
++    if (!(p_eglGetProcAddress = dlsym( egl, "eglGetProcAddress" ))) return;
++#define DO_FUNC(f) if (!(p_##f = dlsym( egl, #f ))) return
++    EGL_FUNCS;
++#undef DO_FUNC
++#define DO_FUNC(t, f) if (!(p_##f = (t)p_eglGetProcAddress( #f ))) return
++    EGL_EXT_FUNCS;
++#undef DO_FUNC
++    if (!p_eglBindAPI( EGL_OPENGL_ES_API )) return;
++    if (!p_eglQueryDevicesEXT( MAX_GPUS, devices, &count )) return;
++    for (i = 0; i < count; i++) add_gpu( devices[i] );
++    /* Old GPUs don't tell how their buffers are laid out. Only the GPU that made such
++     * a buffer can read it, so don't take them when there is a choice. */
++    if (gpu_count == 1) add_modifier( DRM_MOD_INVALID );
++    /* after the drivers are loaded, to run before their own exit functions */
++    if (gpu_count) atexit( stop_gpus );
++}
++
++static BOOL read_gpu_image( const struct gpu *gpu, const EGLint *attribs, UINT width, UINT height, UINT32 *pixels )
++{
++    GLuint texture = 0, framebuffer = 0;
++    EGLImageKHR image;
++    BOOL ret = FALSE;
++
++    if (!p_eglMakeCurrent( gpu->display, EGL_NO_SURFACE, EGL_NO_SURFACE, gpu->context )) return FALSE;
++    image = p_eglCreateImageKHR( gpu->display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attribs );
++    if (image != EGL_NO_IMAGE_KHR)
++    {
++        while (p_glGetError()) {}
++        p_glGenTextures( 1, &texture );
++        p_glBindTexture( GL_TEXTURE_2D, texture );
++        p_glEGLImageTargetTexture2DOES( GL_TEXTURE_2D, image );
++        p_glGenFramebuffers( 1, &framebuffer );
++        p_glBindFramebuffer( GL_FRAMEBUFFER, framebuffer );
++        p_glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0 );
++        if (p_glCheckFramebufferStatus( GL_FRAMEBUFFER ) == GL_FRAMEBUFFER_COMPLETE)
++        {
++            p_glReadPixels( 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels );
++            ret = !p_glGetError();
++        }
++        p_glDeleteFramebuffers( 1, &framebuffer );
++        p_glDeleteTextures( 1, &texture );
++        p_eglDestroyImageKHR( gpu->display, image );
++    }
++    p_eglMakeCurrent( gpu->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT );
++    return ret;
++}
++
++/* Read a GPU buffer into cast->pixels, as RGBA */
++static BOOL read_gpu_buffer( struct cast *cast, const struct spa_buffer *buffer )
++{
++    static const EGLint plane_attribs[MAX_PLANES][5] =
++    {
++#define PLANE(n) { EGL_DMA_BUF_PLANE##n##_FD_EXT, EGL_DMA_BUF_PLANE##n##_OFFSET_EXT, EGL_DMA_BUF_PLANE##n##_PITCH_EXT, \
++                   EGL_DMA_BUF_PLANE##n##_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE##n##_MODIFIER_HI_EXT }
++        PLANE(0), PLANE(1), PLANE(2), PLANE(3)
++#undef PLANE
++    };
++    UINT width = cast->format.size.width, height = cast->format.size.height, i;
++    size_t size = (size_t)width * height * 4;
++    EGLint attribs[7 + MAX_PLANES * 10], *a = attribs;
++    BOOL ret = FALSE;
++
++    if (!width || !height || buffer->n_datas > MAX_PLANES) return FALSE;
++    if (size != cast->pixels_size)
++    {
++        free( cast->pixels );
++        cast->pixels = malloc( size );
++        cast->pixels_size = cast->pixels ? size : 0;
++    }
++    if (!cast->pixels) return FALSE;
++
++    *a++ = EGL_WIDTH;
++    *a++ = width;
++    *a++ = EGL_HEIGHT;
++    *a++ = height;
++    *a++ = EGL_LINUX_DRM_FOURCC_EXT;
++    *a++ = cast->format.format == SPA_VIDEO_FORMAT_BGRA ? DRM_ARGB8888 : DRM_XRGB8888;
++    for (i = 0; i < buffer->n_datas; i++)
++    {
++        const struct spa_data *d = &buffer->datas[i];
++
++        *a++ = plane_attribs[i][0];
++        *a++ = d->fd;
++        *a++ = plane_attribs[i][1];
++        *a++ = d->chunk->offset;
++        *a++ = plane_attribs[i][2];
++        *a++ = d->chunk->stride;
++        if (cast->format.modifier == DRM_MOD_INVALID) continue;
++        *a++ = plane_attribs[i][3];
++        *a++ = (UINT32)cast->format.modifier;
++        *a++ = plane_attribs[i][4];
++        *a++ = (UINT32)(cast->format.modifier >> 32);
++    }
++    *a = EGL_NONE;
++
++    /* the desktop does not say which GPU it uses */
++    pthread_mutex_lock( &gpu_mutex );
++    for (i = 0; i < gpu_count && !ret; i++)
++    {
++        int index = (last_gpu + i) % gpu_count;
++        if ((ret = read_gpu_image( &gpus[index], attribs, width, height, cast->pixels ))) last_gpu = index;
++    }
++    pthread_mutex_unlock( &gpu_mutex );
++    return ret;
++}
++
++/**********************************************************************
++ * The token that lets the desktop share the same screen again without asking.
++ * It is only given when the user allows it, and changes every time.
++ */
++
++static BOOL token_path( char *path, size_t size )
++{
++    const char *prefix = getenv( "WINEPREFIX" );
++    return prefix && snprintf( path, size, "%s/.screencast-token", prefix ) < size;
++}
++
++static BOOL load_token( char *token, size_t size )
++{
++    char path[4096];
++    ssize_t len;
++    int fd;
++
++    if (!token_path( path, sizeof(path) ) || (fd = open( path, O_RDONLY | O_CLOEXEC )) == -1) return FALSE;
++    len = read( fd, token, size - 1 );
++    close( fd );
++    if (len <= 0) return FALSE;
++    token[len] = 0;
++    return TRUE;
++}
++
++static void save_token( const char *token )
++{
++    char path[4096];
++    int fd;
++
++    if (!token_path( path, sizeof(path) )) return;
++    if (!token)
++    {
++        unlink( path );
++        return;
++    }
++    if ((fd = open( path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 )) == -1) return;
++    if (write( fd, token, strlen( token ) ) != strlen( token )) unlink( path );
++    close( fd );
++}
++
++/**********************************************************************
++ * D-Bus
++ */
++
++static void add_option( DBusMessageIter *dict, const char *key, int type, const char *signature, const void *value )
++{
++    DBusMessageIter entry, variant;
++
++    p_dbus_message_iter_open_container( dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry );
++    p_dbus_message_iter_append_basic( &entry, DBUS_TYPE_STRING, &key );
++    p_dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, signature, &variant );
++    p_dbus_message_iter_append_basic( &variant, type, value );
++    p_dbus_message_iter_close_container( &entry, &variant );
++    p_dbus_message_iter_close_container( dict, &entry );
++}
++
++static void add_string( DBusMessageIter *dict, const char *key, const char *value )
++{
++    add_option( dict, key, DBUS_TYPE_STRING, "s", &value );
++}
++
++static void add_uint( DBusMessageIter *dict, const char *key, dbus_uint32_t value )
++{
++    add_option( dict, key, DBUS_TYPE_UINT32, "u", &value );
++}
++
++/* Point value to the content of an a{sv} entry */
++static BOOL find_option( DBusMessageIter dict, const char *key, DBusMessageIter *value )
++{
++    for (; p_dbus_message_iter_get_arg_type( &dict ) == DBUS_TYPE_DICT_ENTRY; p_dbus_message_iter_next( &dict ))
++    {
++        DBusMessageIter entry;
++        const char *name;
++
++        p_dbus_message_iter_recurse( &dict, &entry );
++        p_dbus_message_iter_get_basic( &entry, &name );
++        if (strcmp( name, key )) continue;
++        p_dbus_message_iter_next( &entry );
++        p_dbus_message_iter_recurse( &entry, value );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL is_unused(void)
++{
++    BOOL ret;
++
++    pthread_mutex_lock( &cast_mutex );
++    ret = now() - last_read >= IDLE_SECONDS;
++    pthread_mutex_unlock( &cast_mutex );
++    return ret;
++}
++
++/* Start a call to the portal. The caller adds the options to dict, then calls finish_request(). */
++static DBusMessage *start_request( struct cast *cast, const char *method, BOOL parent, char *token, size_t size,
++                                   DBusMessageIter *iter, DBusMessageIter *dict )
++{
++    const char *none = "";
++    DBusMessage *msg;
++
++    if (!(msg = p_dbus_message_new_method_call( PORTAL_NAME, PORTAL_PATH, CAST_IFACE, method ))) return NULL;
++    p_dbus_message_iter_init_append( msg, iter );
++    if (cast->session) p_dbus_message_iter_append_basic( iter, DBUS_TYPE_OBJECT_PATH, &cast->session );
++    if (parent) p_dbus_message_iter_append_basic( iter, DBUS_TYPE_STRING, &none );
++    p_dbus_message_iter_open_container( iter, DBUS_TYPE_ARRAY, "{sv}", dict );
++    snprintf( token, size, "wine%u_%u", (unsigned int)getpid(), ++cast->counter );
++    add_string( dict, "handle_token", token );
++    return msg;
++}
++
++/* Send the call and wait for the answer, that comes as a signal once the user has
++ * chosen. On success, results points to the a{sv} of the returned message. */
++static DBusMessage *finish_request( struct cast *cast, DBusMessage *msg, const char *token,
++                                    DBusMessageIter *iter, DBusMessageIter *dict, DBusMessageIter *results )
++{
++    char path[256], rule[512], *p;
++    dbus_uint32_t response = 1;
++    DBusMessage *reply;
++
++    p_dbus_message_iter_close_container( iter, dict );
++
++    /* the path is known in advance, listen before the call to not miss the answer */
++    snprintf( path, sizeof(path), PORTAL_PATH "/request/%s/%s", p_dbus_bus_get_unique_name( cast->conn ) + 1, token );
++    for (p = path + strlen( PORTAL_PATH "/request/" ); *p && *p != '/'; p++) if (*p == '.') *p = '_';
++    snprintf( rule, sizeof(rule), "type='signal',interface='" REQUEST_IFACE "',member='Response',path='%s'", path );
++    p_dbus_bus_add_match( cast->conn, rule, NULL );
++
++    reply = p_dbus_connection_send_with_reply_and_block( cast->conn, msg, 25000, NULL );
++    p_dbus_message_unref( msg );
++    if (!reply) return NULL;
++    p_dbus_message_unref( reply );
++
++    while (p_dbus_connection_read_write( cast->conn, 200 ))
++    {
++        while ((msg = p_dbus_connection_pop_message( cast->conn )))
++        {
++            if (p_dbus_message_is_signal( msg, REQUEST_IFACE, "Response" ) &&
++                !strcmp( p_dbus_message_get_path( msg ), path ))
++            {
++                p_dbus_message_iter_init( msg, iter );
++                p_dbus_message_iter_get_basic( iter, &response );
++                p_dbus_message_iter_next( iter );
++                if (!response && p_dbus_message_iter_get_arg_type( iter ) == DBUS_TYPE_ARRAY)
++                {
++                    p_dbus_message_iter_recurse( iter, results );
++                    return msg;
++                }
++                p_dbus_message_unref( msg );
++                return NULL;
++            }
++            p_dbus_message_unref( msg );
++        }
++    }
++    return NULL;
++}
++
++static UINT32 get_cursor_modes( struct cast *cast )
++{
++    const char *iface = CAST_IFACE, *name = "AvailableCursorModes";
++    DBusMessage *msg, *reply;
++    DBusMessageIter iter, variant;
++    dbus_uint32_t modes = 0;
++
++    if (!(msg = p_dbus_message_new_method_call( PORTAL_NAME, PORTAL_PATH, "org.freedesktop.DBus.Properties", "Get" )))
++        return 0;
++    p_dbus_message_append_args( msg, DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID );
++    reply = p_dbus_connection_send_with_reply_and_block( cast->conn, msg, 5000, NULL );
++    p_dbus_message_unref( msg );
++    if (!reply) return 0;
++    if (p_dbus_message_iter_init( reply, &iter ) && p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_VARIANT)
++    {
++        p_dbus_message_iter_recurse( &iter, &variant );
++        if (p_dbus_message_iter_get_arg_type( &variant ) == DBUS_TYPE_UINT32)
++            p_dbus_message_iter_get_basic( &variant, &modes );
++    }
++    p_dbus_message_unref( reply );
++    return modes;
++}
++
++static BOOL get_int_pair( DBusMessageIter dict, const char *key, dbus_int32_t *a, dbus_int32_t *b )
++{
++    DBusMessageIter value, pair;
++
++    if (!find_option( dict, key, &value )) return FALSE;
++    if (p_dbus_message_iter_get_arg_type( &value ) != DBUS_TYPE_STRUCT) return FALSE;
++    p_dbus_message_iter_recurse( &value, &pair );
++    p_dbus_message_iter_get_basic( &pair, a );
++    p_dbus_message_iter_next( &pair );
++    p_dbus_message_iter_get_basic( &pair, b );
++    return TRUE;
++}
++
++/* Ask for a monitor. Returns a PipeWire socket, or -1 */
++static int open_portal( struct cast *cast )
++{
++    dbus_int32_t x = 0, y = 0, width = 0, height = 0;
++    DBusMessageIter iter, dict, results, value, stream;
++    char token[64], restore[512];
++    DBusMessage *msg, *reply;
++    dbus_uint32_t node;
++    const char *str;
++    int fd = -1;
++
++    if (!(cast->conn = p_dbus_bus_get_private( DBUS_BUS_SESSION, NULL ))) return -1;
++    p_dbus_connection_set_exit_on_disconnect( cast->conn, FALSE );
++
++    if (!(msg = start_request( cast, "CreateSession", FALSE, token, sizeof(token), &iter, &dict ))) return -1;
++    add_string( &dict, "session_handle_token", token );
++    if (!(msg = finish_request( cast, msg, token, &iter, &dict, &results ))) return -1;
++    if (find_option( results, "session_handle", &value ))
++    {
++        p_dbus_message_iter_get_basic( &value, &str );
++        cast->session = strdup( str );
++    }
++    p_dbus_message_unref( msg );
++    if (!cast->session) return -1;
++    p_dbus_bus_add_match( cast->conn, "type='signal',interface='" SESSION_IFACE "',member='Closed'", NULL );
++
++    if (!(msg = start_request( cast, "SelectSources", FALSE, token, sizeof(token), &iter, &dict ))) return -1;
++    add_uint( &dict, "types", 1 /* monitors */ );
++    if (get_cursor_modes( cast ) & 2) add_uint( &dict, "cursor_mode", 2 /* drawn in the image, like on Windows */ );
++    add_uint( &dict, "persist_mode", 2 /* until the user revokes it */ );
++    if (load_token( restore, sizeof(restore) )) add_string( &dict, "restore_token", restore );
++    if (!(msg = finish_request( cast, msg, token, &iter, &dict, &results ))) return -1;
++    p_dbus_message_unref( msg );
++
++    if (!(msg = start_request( cast, "Start", TRUE, token, sizeof(token), &iter, &dict ))) return -1;
++    if (!(msg = finish_request( cast, msg, token, &iter, &dict, &results ))) return -1;
++    if (find_option( results, "restore_token", &value ))
++    {
++        p_dbus_message_iter_get_basic( &value, &str );
++        save_token( str );
++    }
++    else save_token( NULL );
++    if (!find_option( results, "streams", &value ) || p_dbus_message_iter_get_arg_type( &value ) != DBUS_TYPE_ARRAY)
++    {
++        p_dbus_message_unref( msg );
++        return -1;
++    }
++    p_dbus_message_iter_recurse( &value, &stream );
++    if (p_dbus_message_iter_get_arg_type( &stream ) != DBUS_TYPE_STRUCT)
++    {
++        p_dbus_message_unref( msg );
++        return -1;
++    }
++    p_dbus_message_iter_recurse( &stream, &value );
++    p_dbus_message_iter_get_basic( &value, &node );
++    cast->node = node;
++    p_dbus_message_iter_next( &value );
++    p_dbus_message_iter_recurse( &value, &dict );
++    get_int_pair( dict, "position", &x, &y );
++    if (!get_int_pair( dict, "size", &width, &height )) width = height = 0;
++    p_dbus_message_unref( msg );
++
++    pthread_mutex_lock( &cast_mutex );
++    monitor_x = x;
++    monitor_y = y;
++    monitor_width = width;
++    monitor_height = height;
++    pthread_mutex_unlock( &cast_mutex );
++
++    if (!(msg = p_dbus_message_new_method_call( PORTAL_NAME, PORTAL_PATH, CAST_IFACE, "OpenPipeWireRemote" ))) return -1;
++    p_dbus_message_iter_init_append( msg, &iter );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_OBJECT_PATH, &cast->session );
++    p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &dict );
++    p_dbus_message_iter_close_container( &iter, &dict );
++    reply = p_dbus_connection_send_with_reply_and_block( cast->conn, msg, 25000, NULL );
++    p_dbus_message_unref( msg );
++    if (!reply) return -1;
++    if (!p_dbus_message_get_args( reply, NULL, DBUS_TYPE_UNIX_FD, &fd, DBUS_TYPE_INVALID )) fd = -1;
++    p_dbus_message_unref( reply );
++    return fd;
++}
++
++/**********************************************************************
++ * PipeWire. These run in its loop.
++ */
++
++static void on_param_changed( void *data, uint32_t id, const struct spa_pod *param )
++{
++    struct cast *cast = data;
++    uint8_t buffer[256];
++    struct spa_pod_builder b = SPA_POD_BUILDER_INIT( buffer, sizeof(buffer) );
++    const struct spa_pod *params[1];
++    int types = (1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd);
++
++    if (!param || id != SPA_PARAM_Format) return;
++    if (spa_format_video_raw_parse( param, &cast->format ) < 0) return;
++    if (spa_pod_find_prop( param, NULL, SPA_FORMAT_VIDEO_modifier )) types = 1 << SPA_DATA_DmaBuf;
++    params[0] = spa_pod_builder_add_object( &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
++            SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int( types ) );
++    p_pw_stream_update_params( cast->stream, params, 1 );
++}
++
++static void copy_frame( struct cast *cast, const struct spa_buffer *buffer )
++{
++    const struct spa_data *d = &buffer->datas[0];
++    UINT width = cast->format.size.width, height = cast->format.size.height, x, y;
++    UINT stride = d->chunk->stride > 0 ? d->chunk->stride : width * 4;
++    UINT offset = d->maxsize ? d->chunk->offset % d->maxsize : 0;
++    BOOL swap = cast->format.format == SPA_VIDEO_FORMAT_RGBx || cast->format.format == SPA_VIDEO_FORMAT_RGBA;
++    const BYTE *data = d->data;
++
++    if (d->type == SPA_DATA_DmaBuf)
++    {
++        if (!read_gpu_buffer( cast, buffer )) return;
++        data = (const BYTE *)cast->pixels;
++        stride = width * 4;
++        swap = TRUE;
++    }
++    else
++    {
++        if (!data || !width || !height || stride < width * 4) return;
++        if (offset + (UINT64)stride * (height - 1) + width * 4 > d->maxsize) return;
++        data += offset;
++    }
++
++    cast->got_frame = TRUE;
++    pthread_mutex_lock( &cast_mutex );
++    if (width != frame_width || height != frame_height)
++    {
++        free( frame );
++        frame = malloc( (size_t)width * height * 4 );
++        frame_width = frame ? width : 0;
++        frame_height = frame ? height : 0;
++    }
++    for (y = 0; frame && y < height; y++)
++    {
++        const UINT32 *src = (const UINT32 *)(data + (size_t)y * stride);
++        UINT32 *dst = frame + (size_t)y * width;
++
++        if (!swap) memcpy( dst, src, width * 4 );
++        else for (x = 0; x < width; x++)
++            dst[x] = (src[x] & 0x00ff00) | ((src[x] & 0xff) << 16) | ((src[x] >> 16) & 0xff);
++    }
++    pthread_mutex_unlock( &cast_mutex );
++}
++
++static void on_process( void *data )
++{
++    struct cast *cast = data;
++    struct pw_buffer *buf, *last = NULL;
++
++    while ((buf = p_pw_stream_dequeue_buffer( cast->stream )))
++    {
++        if (last) p_pw_stream_queue_buffer( cast->stream, last );
++        last = buf;
++    }
++    if (!last) return;
++    if (last->buffer->n_datas)
++    {
++        const struct spa_data *d = &last->buffer->datas[0];
++        /* an empty chunk only carries metadata, like the cursor position */
++        if (d->chunk->size && !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) copy_frame( cast, last->buffer );
++    }
++    p_pw_stream_queue_buffer( cast->stream, last );
++}
++
++static const struct pw_stream_events stream_events =
++{
++    PW_VERSION_STREAM_EVENTS,
++    .param_changed = on_param_changed,
++    .process = on_process,
++};
++
++/* What we can receive: plain memory, or GPU buffers in one of the known layouts */
++static const struct spa_pod *build_format( struct spa_pod_builder *b, UINT32 gpu_format )
++{
++    struct spa_pod_frame frames[2];
++    int i;
++
++    spa_pod_builder_push_object( b, &frames[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat );
++    spa_pod_builder_add( b, SPA_FORMAT_mediaType, SPA_POD_Id( SPA_MEDIA_TYPE_video ),
++                         SPA_FORMAT_mediaSubtype, SPA_POD_Id( SPA_MEDIA_SUBTYPE_raw ), 0 );
++    if (gpu_format)
++    {
++        spa_pod_builder_add( b, SPA_FORMAT_VIDEO_format, SPA_POD_Id( gpu_format ), 0 );
++        spa_pod_builder_prop( b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE );
++        spa_pod_builder_push_choice( b, &frames[1], SPA_CHOICE_Enum, 0 );
++        spa_pod_builder_long( b, modifiers[0] ); /* the default comes first */
++        for (i = 0; i < modifier_count; i++) spa_pod_builder_long( b, modifiers[i] );
++        spa_pod_builder_pop( b, &frames[1] );
++    }
++    else spa_pod_builder_add( b, SPA_FORMAT_VIDEO_format,
++                              SPA_POD_CHOICE_ENUM_Id( 5, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
++                                                      SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx,
++                                                      SPA_VIDEO_FORMAT_RGBA ), 0 );
++    spa_pod_builder_add( b, SPA_FORMAT_VIDEO_size,
++                         SPA_POD_CHOICE_RANGE_Rectangle( &SPA_RECTANGLE( 1920, 1080 ), &SPA_RECTANGLE( 1, 1 ),
++                                                         &SPA_RECTANGLE( 16384, 16384 ) ),
++                         SPA_FORMAT_VIDEO_framerate,
++                         SPA_POD_CHOICE_RANGE_Fraction( &SPA_FRACTION( 60, 1 ), &SPA_FRACTION( 0, 1 ),
++                                                        &SPA_FRACTION( 1000, 1 ) ), 0 );
++    return spa_pod_builder_pop( b, &frames[0] );
++}
++
++static BOOL open_stream( struct cast *cast, int fd )
++{
++    uint8_t buffer[8192];
++    struct spa_pod_builder b = SPA_POD_BUILDER_INIT( buffer, sizeof(buffer) );
++    const struct spa_pod *params[3];
++    BOOL ret = FALSE;
++    int count = 0;
++
++    open_gpus();
++
++    if (!(cast->loop = p_pw_thread_loop_new( "wine-screencast", NULL )))
++    {
++        close( fd );
++        return FALSE;
++    }
++    if (!(cast->context = p_pw_context_new( p_pw_thread_loop_get_loop( cast->loop ), NULL, 0 )))
++    {
++        close( fd );
++        return FALSE;
++    }
++    if (p_pw_thread_loop_start( cast->loop ) < 0)
++    {
++        close( fd );
++        return FALSE;
++    }
++
++    p_pw_thread_loop_lock( cast->loop );
++    /* this takes the fd, also when it fails */
++    if (!(cast->core = p_pw_context_connect_fd( cast->context, fd, NULL, 0 ))) goto done;
++    if (!(cast->stream = p_pw_stream_new( cast->core, "Wine screen capture",
++                                          p_pw_properties_new( PW_KEY_MEDIA_TYPE, "Video",
++                                                               PW_KEY_MEDIA_CATEGORY, "Capture",
++                                                               PW_KEY_MEDIA_ROLE, "Screen", NULL ))))
++        goto done;
++    p_pw_stream_add_listener( cast->stream, &cast->listener, &stream_events, cast );
++
++    /* plain memory first, it needs nothing from our side */
++    params[count++] = build_format( &b, 0 );
++    if (modifier_count)
++    {
++        params[count++] = build_format( &b, SPA_VIDEO_FORMAT_BGRx );
++        params[count++] = build_format( &b, SPA_VIDEO_FORMAT_BGRA );
++    }
++    ret = p_pw_stream_connect( cast->stream, PW_DIRECTION_INPUT, cast->node,
++                               PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, count ) >= 0;
++done:
++    p_pw_thread_loop_unlock( cast->loop );
++    return ret;
++}
++
++/**********************************************************************
++ * The capture thread
++ */
++
++static void close_cast( struct cast *cast )
++{
++    if (cast->loop) p_pw_thread_loop_stop( cast->loop );
++    if (cast->stream) p_pw_stream_destroy( cast->stream );
++    if (cast->core) p_pw_core_disconnect( cast->core );
++    if (cast->context) p_pw_context_destroy( cast->context );
++    if (cast->loop) p_pw_thread_loop_destroy( cast->loop );
++    if (cast->conn)
++    {
++        DBusMessage *msg;
++
++        if (cast->session && !cast->closed && p_dbus_connection_get_is_connected( cast->conn ) &&
++            (msg = p_dbus_message_new_method_call( PORTAL_NAME, cast->session, SESSION_IFACE, "Close" )))
++        {
++            p_dbus_connection_send( cast->conn, msg, NULL );
++            p_dbus_connection_flush( cast->conn );
++            p_dbus_message_unref( msg );
++        }
++        p_dbus_connection_close( cast->conn );
++        p_dbus_connection_unref( cast->conn );
++    }
++    free( cast->session );
++    free( cast->pixels );
++}
++
++/* A desktop where nothing moves sends a single frame when the capture starts, and
++ * it can get lost. Pausing the stream makes it send another one. */
++static void ask_first_frame( struct cast *cast, int tick )
++{
++    p_pw_thread_loop_lock( cast->loop );
++    if (!cast->got_frame || !(tick % 2)) p_pw_stream_set_active( cast->stream, !(tick % 2) );
++    p_pw_thread_loop_unlock( cast->loop );
++}
++
++static void *cast_thread( void *arg )
++{
++    struct cast cast = {0};
++    BOOL running = FALSE;
++    DBusMessage *msg;
++    int fd, tick = 0;
++
++    if ((fd = open_portal( &cast )) != -1) running = open_stream( &cast, fd );
++
++    while (running && !cast.closed && !is_unused())
++    {
++        if (!p_dbus_connection_read_write( cast.conn, 500 )) break;
++        /* one second to get a frame, then five tries */
++        if (tick < 12 && ++tick > 2) ask_first_frame( &cast, tick );
++        while ((msg = p_dbus_connection_pop_message( cast.conn )))
++        {
++            if (p_dbus_message_is_signal( msg, SESSION_IFACE, "Closed" ) &&
++                !strcmp( p_dbus_message_get_path( msg ), cast.session ))
++                cast.closed = TRUE;
++            p_dbus_message_unref( msg );
++        }
++    }
++    close_cast( &cast );
++
++    pthread_mutex_lock( &cast_mutex );
++    free( frame );
++    frame = NULL;
++    frame_width = frame_height = 0;
++    cast_state = (running && !cast.closed) ? CAST_IDLE : CAST_REFUSED;
++    pthread_mutex_unlock( &cast_mutex );
++    return NULL;
++}
++
++static void start_cast(void)
++{
++    pthread_attr_t attr;
++    pthread_t thread;
++
++    cast_state = CAST_REFUSED;
++    if (!load_libraries()) return;
++    pthread_attr_init( &attr );
++    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
++    if (!pthread_create( &thread, &attr, cast_thread, NULL )) cast_state = CAST_RUNNING;
++    pthread_attr_destroy( &attr );
++}
++
++/**********************************************************************
++ * Where the captured monitor is on the X11 screen
++ */
++
++static void get_monitor_rect( RECT *rect )
++{
++#ifdef SONAME_LIBXRANDR
++    static XRRMonitorInfo *(*pXRRGetMonitors)( Display *, Window, Bool, int * );
++    static void (*pXRRFreeMonitors)( XRRMonitorInfo * );
++    static BOOL loaded;
++    XRRMonitorInfo *monitors;
++    int i, count = 0;
++#endif
++
++    SetRect( rect, monitor_x, monitor_y, monitor_x + frame_width, monitor_y + frame_height );
++
++#ifdef SONAME_LIBXRANDR
++    if (!loaded)
++    {
++        void *handle = dlopen( SONAME_LIBXRANDR, RTLD_NOW );
++        if (handle)
++        {
++            pXRRGetMonitors = dlsym( handle, "XRRGetMonitors" );
++            pXRRFreeMonitors = dlsym( handle, "XRRFreeMonitors" );
++        }
++        loaded = TRUE;
++    }
++    if (!pXRRGetMonitors || !pXRRFreeMonitors) return;
++    if (!(monitors = pXRRGetMonitors( gdi_display, root_window, True, &count ))) return;
++    for (i = 0; i < count; i++)
++    {
++        const XRRMonitorInfo *m = &monitors[i];
++        /* The portal counts in desktop units, X11 may use pixels: with a scale of
++         * 1.5, both the size and the position are 1.5 times bigger. */
++        double scale = monitor_width ? (double)m->width / monitor_width : 1.0;
++
++        if (count > 1 && monitor_width &&
++            (fabs( m->height - monitor_height * scale ) > 2 || fabs( m->x - monitor_x * scale ) > 2 ||
++             fabs( m->y - monitor_y * scale ) > 2))
++            continue;
++        SetRect( rect, m->x, m->y, m->x + m->width, m->y + m->height );
++        break;
++    }
++    pXRRFreeMonitors( monitors );
++#endif
++}
++
++/***********************************************************************
++ *           screencast_read
++ *
++ * Copy the real screen over an image of the root window, that is black on Wayland.
++ * x and y are the position of the image on the screen.
++ */
++void screencast_read( XImage *image, int x, int y )
++{
++    static int enabled = -1;
++    RECT monitor, area;
++    int row, col;
++
++    if (enabled == -1)
++    {
++        const char *env = getenv( "PROTON_USE_PORTAL_SCREENCAST" );
++        enabled = (!env || strcmp( env, "0" )) && X11DRV_HasWindowManager( "xwayland" );
++        TRACE( "screen capture through the portal: %d\n", enabled );
++    }
++    if (!enabled || image->width * image->height < MIN_PIXELS) return;
++    if (image->bits_per_pixel != 32 || default_visual.red_mask != 0xff0000 || default_visual.blue_mask != 0xff) return;
++
++    pthread_mutex_lock( &cast_mutex );
++    /* ask again when the program comes back to it after a pause */
++    if (cast_state == CAST_REFUSED && now() - last_read >= IDLE_SECONDS) cast_state = CAST_IDLE;
++    last_read = now();
++    if (cast_state == CAST_IDLE) start_cast();
++
++    if (frame)
++    {
++        get_monitor_rect( &monitor );
++        SetRect( &area, x, y, x + image->width, y + image->height );
++        if (intersect_rect( &area, &area, &monitor ))
++        {
++            int width = monitor.right - monitor.left, height = monitor.bottom - monitor.top;
++
++            for (row = area.top; row < area.bottom; row++)
++            {
++                const UINT32 *src = frame + (size_t)((INT64)(row - monitor.top) * frame_height / height) * frame_width;
++                UINT32 *dst = (UINT32 *)(image->data + (size_t)(row - y) * image->bytes_per_line) + (area.left - x);
++
++                if (width == frame_width)
++                    memcpy( dst, src + (area.left - monitor.left), (area.right - area.left) * 4 );
++                else for (col = area.left; col < area.right; col++)
++                    *dst++ = src[(INT64)(col - monitor.left) * frame_width / width];
++            }
++        }
++    }
++    pthread_mutex_unlock( &cast_mutex );
++}
++
++#else  /* HAVE_SCREENCAST */
++
++void screencast_read( XImage *image, int x, int y )
++{
++}
++
++#endif  /* HAVE_SCREENCAST */
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -229,6 +229,7 @@
+ extern void X11DRV_DestroyWindow( HWND hwnd );
+ extern void X11DRV_FlashWindowEx( PFLASHWINFO pfinfo );
+ extern BOOL X11DRV_HasWindowManager( const char *name );
++extern void screencast_read( XImage *image, int x, int y );
+ extern void X11DRV_GetDC( HDC hdc, HWND hwnd, HWND top, const RECT *win_rect,
+                           const RECT *top_rect, DWORD flags );
+ extern void X11DRV_ReleaseDC( HWND hwnd, HDC hdc );

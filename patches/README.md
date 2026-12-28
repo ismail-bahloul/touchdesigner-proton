@@ -22,6 +22,7 @@ Applied on top of GE-Proton 11-19, in this order. Each file starts with a short 
 | 14 Noto CJK | One to two minutes of black screen at the first start when Noto Sans CJK is installed | new |
 | 15 Wine Mono on demand | Wine downloads and installs Mono in every new prefix, now that it isn't in the build | new |
 | 16 desktop file dialog | Wine's old file dialog. TouchDesigner now opens the one of your desktop. `PROTON_USE_PORTAL_FILE_DIALOG=0` goes back | new, from [wine-native-file-picker](https://github.com/Camstraps/wine-native-file-picker) |
+| 17 screen capture | Screen Grab is black on Wayland. The desktop now asks which screen to share. `PROTON_USE_PORTAL_SCREENCAST=0` turns it off | new |
 
 07 and 08 fix the D3D12 fence code that was added in GE-Proton 11-19. Older versions don't need them.
 
