@@ -1,0 +1,157 @@
+Subject: [PATCH] win32u: Wait for the GPU before destroying a descriptor pool
+
+TouchDesigner deletes the FFT of a Spectrum TOP while the GPU still uses it. The Linux
+NVIDIA driver loses the device: "Vulkan Device Error", and TouchDesigner closes. VkFFT destroys its descriptor pools first, so waiting there is
+enough. The wait is skipped when nothing was submitted since the last one.
+
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2012,6 +2012,7 @@
+     device->physical_device = physical_device;
+ 
+     pthread_mutex_init( &device->signaller_mutex, NULL );
++    pthread_rwlock_init( &device->submit_lock, NULL );
+     list_init( &device->sem_poll_list );
+     list_init( &device->free_fence_ops_list );
+ 
+@@ -2072,6 +2073,7 @@
+         TRACE( "Signaller thread shut down.\n" );
+     }
+     pthread_mutex_destroy(&device->signaller_mutex);
++    pthread_rwlock_destroy( &device->submit_lock );
+     LIST_FOR_EACH_ENTRY_SAFE( op, next, &device->free_fence_ops_list, struct pending_d3d12_fence_op, entry )
+     {
+         device->p_vkDestroySemaphore( device->host.device, op->local_sem.sem, NULL );
+@@ -7260,7 +7262,9 @@
+ 
+             if (host_resumes) device_restart_frame_pacing( device );
+             pthread_mutex_lock( &producer_device_lock );
++            pthread_rwlock_rdlock( &device->submit_lock );
+             res = device->p_vkQueuePresentKHR( queue->host.queue, &host_info );
++            pthread_rwlock_unlock( &device->submit_lock );
+             pthread_mutex_unlock( &producer_device_lock );
+ 
+ host_present_done:
+@@ -7754,6 +7758,8 @@
+         }
+     }
+ 
++    InterlockedIncrement( &device->submit_count );
++    pthread_rwlock_rdlock( &device->submit_lock );
+     if (__atomic_load_n( &managed_queue_lock_needed, __ATOMIC_ACQUIRE ))
+     {
+         pthread_mutex_lock( &producer_device_lock );
+@@ -7762,6 +7768,7 @@
+     }
+     else
+         res = device->p_vkQueueSubmit( queue->host.queue, count, submits, fence ? fence->host.fence : 0 );
++    pthread_rwlock_unlock( &device->submit_lock );
+ 
+ failed:
+     mem_free( &pool );
+@@ -7833,6 +7840,8 @@
+         }
+     }
+ 
++    InterlockedIncrement( &device->submit_count );
++    pthread_rwlock_rdlock( &device->submit_lock );
+     if (__atomic_load_n( &managed_queue_lock_needed, __ATOMIC_ACQUIRE ))
+     {
+         pthread_mutex_lock( &producer_device_lock );
+@@ -7841,6 +7850,7 @@
+     }
+     else
+         res = p_vkQueueSubmit2( queue->host.queue, count, submits, fence ? fence->host.fence : 0 );
++    pthread_rwlock_unlock( &device->submit_lock );
+ 
+ failed:
+     mem_free( &pool );
+@@ -7869,6 +7879,49 @@
+     return queue_submit( queue, count, submits, client_fence, device->p_vkQueueSubmit2KHR );
+ }
+ 
++/* Wait until the GPU is done with everything submitted so far. Not vkDeviceWaitIdle:
++ * it would never return if a submit waits for a semaphore signaled later. */
++static void wait_submitted_work( struct vulkan_device *device )
++{
++    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    VkDevice host_device = device->host.device;
++
++    for (uint64_t i = 0; i < device->queue_count; i++)
++    {
++        VkFence fence;
++        VkResult res;
++
++        if (device->p_vkCreateFence( host_device, &fence_info, NULL, &fence )) return;
++        pthread_rwlock_wrlock( &device->submit_lock );
++        res = device->p_vkQueueSubmit( device->queues[i].host.queue, 0, NULL, fence );
++        pthread_rwlock_unlock( &device->submit_lock );
++        if (!res && device->p_vkWaitForFences( host_device, 1, &fence, VK_TRUE, 1000000000 ) == VK_TIMEOUT)
++        {
++            WARN( "queue %u of device %p is still busy\n", (UINT)i, device );
++            continue; /* the fence is in use, leak it */
++        }
++        device->p_vkDestroyFence( host_device, fence, NULL );
++    }
++}
++
++static void win32u_vkDestroyDescriptorPool( VkDevice client_device, VkDescriptorPool descriptor_pool, const VkAllocationCallbacks *allocator )
++{
++    struct vulkan_device *device = vulkan_device_from_handle( client_device );
++    LONG submit_count = ReadAcquire( &device->submit_count );
++
++    TRACE( "device %p, descriptor_pool 0x%s, allocator %p\n", device, wine_dbgstr_longlong(descriptor_pool), allocator );
++
++    /* VkFFT destroys its descriptor pools, its pipelines and its buffers, in this order.
++     * TouchDesigner deletes a Spectrum TOP while the GPU still uses them, and loses the device. */
++    if (descriptor_pool && ReadAcquire( &device->idle_count ) != submit_count)
++    {
++        wait_submitted_work( device );
++        InterlockedExchange( &device->idle_count, submit_count );
++    }
++
++    device->p_vkDestroyDescriptorPool( device->host.device, descriptor_pool, NULL /* allocator */ );
++}
++
+ static VkResult win32u_vkGetSemaphoreCounterValue( VkDevice client_device, VkSemaphore client_semaphore, uint64_t *value )
+ {
+     struct vulkan_device *device = vulkan_device_from_handle( client_device );
+@@ -8558,6 +8611,7 @@
+     .p_vkCreateSemaphore = win32u_vkCreateSemaphore,
+     .p_vkCreateSwapchainKHR = win32u_vkCreateSwapchainKHR,
+     .p_vkCreateWin32SurfaceKHR = win32u_vkCreateWin32SurfaceKHR,
++    .p_vkDestroyDescriptorPool = win32u_vkDestroyDescriptorPool,
+     .p_vkDestroyDevice = win32u_vkDestroyDevice,
+     .p_vkDestroyFence = win32u_vkDestroyFence,
+     .p_vkDestroyInstance = win32u_vkDestroyInstance,
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -247,6 +247,10 @@
+     uint64_t sem_poll_update_value; /* set to sem_poll_update.value by signaller thread once update is processed. */
+     unsigned int allocated_fence_ops_count;
+     BOOL anti_lag_enabled; /* the antiLag feature of VK_AMD_anti_lag is enabled */
++
++    pthread_rwlock_t submit_lock; /* write: submit from a thread that doesn't own the queue */
++    LONG submit_count;
++    LONG idle_count; /* submit_count when the device was last known to be idle */
+ };
+ 
+ static inline struct vulkan_device *vulkan_device_from_handle( VkDevice handle )
+@@ -338,6 +342,7 @@
+     PFN_vkCreateSemaphore p_vkCreateSemaphore;
+     PFN_vkCreateSwapchainKHR p_vkCreateSwapchainKHR;
+     PFN_vkCreateWin32SurfaceKHR p_vkCreateWin32SurfaceKHR;
++    PFN_vkDestroyDescriptorPool p_vkDestroyDescriptorPool;
+     PFN_vkDestroyDevice p_vkDestroyDevice;
+     PFN_vkDestroyFence p_vkDestroyFence;
+     PFN_vkDestroyInstance p_vkDestroyInstance;
+--- a/dlls/winevulkan/make_vulkan
++++ b/dlls/winevulkan/make_vulkan
+@@ -194,6 +194,7 @@
+     "vkCreateSemaphore",
+     "vkCreateSwapchainKHR",
+     "vkCreateWin32SurfaceKHR",
++    "vkDestroyDescriptorPool",
+     "vkDestroyDevice",
+     "vkDestroyFence",
+     "vkDestroyInstance",
