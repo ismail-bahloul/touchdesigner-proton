@@ -1,0 +1,58 @@
+Subject: [PATCH] winex11: Correct the work area KWin leaves at the old scale
+
+When the scale of a screen changes, KWin sends _NET_WORKAREA before it changes
+the scale of Xwayland, and doesn't correct it. Going from 150% back to 100%,
+it says 2880x1551 on a 1920x1080 screen. Wine cuts that to the whole screen, so
+TouchDesigner opens behind the panel and its title bar misses a button.
+
+Put it back in the root window. Seen on KWin 6.8.4.
+
+--- a/dlls/winex11.drv/display.c
++++ b/dlls/winex11.drv/display.c
+@@ -403,6 +403,38 @@
+     return FALSE;
+ }
+ 
++/* When the scale of a screen changes, KWin sends _NET_WORKAREA before it changes the scale of
++ * Xwayland, and never corrects it: after 150% -> 100%, it is 1.5 times too big. Nothing can be
++ * out of the root window, so how far it goes out of it is the old scale.
++ */
++static void fix_stale_work_area( RECT *rect )
++{
++    unsigned int width, height, border, depth;
++    LONG num, den;
++    Window root;
++    int x, y;
++
++    if (!XGetGeometry( gdi_display, DefaultRootWindow(gdi_display), &root, &x, &y, &width, &height, &border, &depth ))
++        return;
++    if (!width || !height || (rect->right <= (LONG)width && rect->bottom <= (LONG)height)) return;
++
++    if ((LONGLONG)rect->right * height > (LONGLONG)rect->bottom * width)
++    {
++        num = width;
++        den = rect->right;
++    }
++    else
++    {
++        num = height;
++        den = rect->bottom;
++    }
++    WARN( "work area %s is out of the %ux%u root window\n", wine_dbgstr_rect(rect), width, height );
++    rect->left = (LONGLONG)rect->left * num / den;
++    rect->top = (LONGLONG)rect->top * num / den;
++    rect->right = (LONGLONG)rect->right * num / den;
++    rect->bottom = (LONGLONG)rect->bottom * num / den;
++}
++
+ RECT get_work_area(const RECT *monitor_rect)
+ {
+     Atom type;
+@@ -446,6 +478,7 @@
+         {
+             SetRect(&work_rect, work_area[0], work_area[1], work_area[0] + work_area[2],
+                     work_area[1] + work_area[3]);
++            fix_stale_work_area( &work_rect );
+ 
+             if (intersect_rect( &work_rect, &work_rect, monitor_rect ))
+             {
